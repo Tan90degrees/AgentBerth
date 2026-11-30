@@ -9,11 +9,19 @@ import { piLaunchCommand, piResumeCommand, piSessionFile, readPiHistory } from '
 import { SshTerminal } from './ssh-terminal';
 import type { SshChallenge, SshSecret, TransferEndpoint } from '../shared/protocol';
 import { localTransferFs, RemoteTransfers, sftpTransferFs } from './remote-transfer';
+import { createServer as createHttpsServer } from 'node:https';
+import { workspaceDirectories, type WorkspaceServerOptions } from './workspace-server';
+import { WorkspaceExtensionUpload } from './workspace-extension';
+import { WORKSPACE_EXTENSION_PATH, WORKSPACE_SERVER_VERSION } from '../shared/workspace-server';
+import { workspaceBuildInfo } from '../shared/workspace-build';
+import { SkillManager, skillRoot } from '../core/skill-files';
+import { builtinSkillProviders } from '../shared/skills';
+import { realpath } from 'node:fs/promises';
 import { createServer, type IncomingMessage } from 'node:http';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { release } from 'node:os';
+import { hostname, release } from 'node:os';
 import { Terminal } from '@xterm/headless';
 import { SerializeAddon } from '@xterm/addon-serialize';
 import { Unicode11Addon } from '@xterm/addon-unicode11';
@@ -65,7 +73,7 @@ interface LiveTerminal {
   log: RunLog | null;
   output: string[]; outputBytes: number; outputTimer: NodeJS.Timeout | null; finishing: Promise<void> | null;
 }
-export interface Client { id: string; disposing: boolean; subscriptions: Set<string>; activity: Map<string, string>; pending: number; abort: AbortController }
+export interface Client { maintenance?: boolean; id: string; disposing: boolean; subscriptions: Set<string>; activity: Map<string, string>; pending: number; abort: AbortController }
 
 export class DaemonServer {
   private stoppingAll:Promise<void>|null=null;
@@ -98,6 +106,8 @@ export class DaemonServer {
   private gitBusy = new Set<string>();
   private worktreeBusy = new Set<string>();
   private http = createServer((_req, res) => { res.writeHead(404); res.end(); });
+  private hosted?: ReturnType<typeof createServer>;
+  private heartbeat?: NodeJS.Timeout;
   private ws = new WebSocketServer({ noServer: true, maxPayload: 128 * 1024 });
   private clients = new Map<WebSocket, Client>();
   private pendingWork = 0;
@@ -119,7 +129,7 @@ export class DaemonServer {
   private recoveryPending = new Map<string, RestartEntry>();
   private restoredRuns = new Map<string, {previousRunId:string|null;runId:string}>();
 
-  constructor(readonly dataDirectory: string, private onShutdown: () => void = () => {}, private spawnPty: typeof pty.spawn = pty.spawn, nativeDiscovery?: NativeDiscovery) {
+  constructor(readonly dataDirectory: string, private onShutdown: () => void = () => {}, private spawnPty: typeof pty.spawn = pty.spawn, nativeDiscovery?: NativeDiscovery, private workspaceServer?:WorkspaceServerOptions) {
     if (nativeDiscovery) this.nativeDiscovery = nativeDiscovery;
     this.store = new Store(dataDirectory);
     this.copies=new IsolatedWorkspaces(dataDirectory);
@@ -161,12 +171,48 @@ export class DaemonServer {
       try { this.pruneLogs(); } catch (error) { this.logError(error); }
     }, 60_000);
     this.pruneTimer.unref();
-    this.http.on('upgrade', (request, socket, head) => {
-      if (!this.authorized(request)) { socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n'); socket.destroy(); return; }
-      this.ws.handleUpgrade(request, socket, head, ws => this.ws.emit('connection', ws, request));
-    });
+    const maintenanceSockets=new WeakSet<WebSocket>();
+    const authorize=(server:ReturnType<typeof createServer>,token:string)=>{
+      server.on('upgrade',(request,socket,head)=>{
+        if(!this.authorized(request,token)){socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n',()=>socket.destroy());return;}
+        this.ws.handleUpgrade(request,socket,head,ws=>{
+          if(server===this.http)maintenanceSockets.add(ws);
+          this.ws.emit('connection',ws,request);
+        });
+      });
+    };
+    authorize(this.http,this.token);
+    if(workspaceServer&&!workspaceServer.sshOnly){
+      const uploads=new WorkspaceExtensionUpload(path.join(dataDirectory,'extension-uploads'),file=>{
+        if(this.closing)throw new Error('后台正在退出，请稍后重试');
+        return this.extensions.install(file);
+      });
+      const handle:Parameters<typeof createServer>[1]=(request,response)=>{
+        if(request.url!==WORKSPACE_EXTENSION_PATH){response.writeHead(404).end();return;}
+        if(!this.authorized(request,workspaceServer.token,WORKSPACE_EXTENSION_PATH)){
+          response.writeHead(401,{Connection:'close'}).end();return;
+        }
+        void uploads.handle(request,response).catch(error=>this.logError(error));
+      };
+      this.hosted=workspaceServer.tls
+        ?createHttpsServer({...workspaceServer.tls,minVersion:'TLSv1.2',handshakeTimeout:8000},handle)
+        :createServer(handle);
+      this.hosted.on('checkContinue',handle);
+      this.hosted.headersTimeout=10_000;
+      this.hosted.requestTimeout=8*60_000;
+      authorize(this.hosted,workspaceServer.token);
+      const responsive=new WeakSet<WebSocket>();
+      this.ws.on('connection',socket=>{responsive.add(socket);socket.on('pong',()=>responsive.add(socket));});
+      this.heartbeat=setInterval(()=>{
+        for(const socket of this.clients.keys()){
+          if(!responsive.has(socket)){socket.terminate();continue;}
+          if(socket.readyState===WebSocket.OPEN){responsive.delete(socket);socket.ping();}
+        }
+      },30_000);
+      this.heartbeat.unref();
+    }
     this.ws.on('connection', socket => {
-      const client: Client = { id: randomUUID(), disposing: false, subscriptions: new Set(), activity: new Map(), pending: 0, abort: new AbortController() };
+      const client: Client = { maintenance:maintenanceSockets.has(socket), id: randomUUID(), disposing: false, subscriptions: new Set(), activity: new Map(), pending: 0, abort: new AbortController() };
       this.clients.set(socket, client);
       socket.on('error', () => socket.close());
       socket.on('close', () => { if (this.sshProvider === client) this.sshProvider = null; for (const pending of this.sshChallenges.values()) if (pending.client === client) pending.reject(new Error('请打开 AgentBerth 后重试 SSH 连接')); client.abort.abort(); for (const live of this.live.values()) live.remote?.activity.release(client); this.clients.delete(socket); });
@@ -184,7 +230,7 @@ export class DaemonServer {
         const blocksIdleShutdown = !['resources','sampleAccelerators','mcpMetrics','mcpRecordCall'].includes(result.data.method);
         client.pending++;
         if (blocksIdleShutdown) this.pendingWork++;
-        void this.dispatch(result.data, client).then(value => this.send(socket, { id: result.data.id, result: value }, ['shutdown','shutdownIdle'].includes(result.data.method) ? this.onShutdown : undefined)).catch(error => this.send(socket, { id: result.data.id, error: error instanceof Error ? error.message : '操作失败', ...(error instanceof RemoteOperationError?{errorCode:error.code,errorDetails:error.details}:{}) })).finally(() => {
+        void this.dispatch(result.data, client).then(value => this.send(socket, { id: result.data.id, result: value }, (['shutdown','shutdownIdle'].includes(result.data.method)||(result.data.method==='workspaceMaintenance'&&result.data.params.action==='stop')) ? this.onShutdown : undefined)).catch(error => this.send(socket, { id: result.data.id, error: error instanceof Error ? error.message : '操作失败', ...(error instanceof RemoteOperationError?{errorCode:error.code,errorDetails:error.details}:{}) })).finally(() => {
           client.pending--;
           if (blocksIdleShutdown) this.pendingWork--;
         });
@@ -192,10 +238,10 @@ export class DaemonServer {
     });
   }
 
-  private authorized(request: IncomingMessage): boolean {
-    if (request.url !== '/rpc' || request.headers.origin) return false;
+  private authorized(request: IncomingMessage,token:string,route='/rpc'): boolean {
+    if (request.url !== route || request.headers.origin) return false;
     const actual = Buffer.from(request.headers.authorization ?? '');
-    const expected = Buffer.from(`Bearer ${this.token}`);
+    const expected = Buffer.from(`Bearer ${token}`);
     return actual.length === expected.length && timingSafeEqual(actual, expected);
   }
   private send(socket: WebSocket, message: unknown, sent?: () => void): void {
@@ -232,7 +278,7 @@ export class DaemonServer {
     for (const client of this.clients.values()) for (const id of client.activity.keys()) if (!valid.has(id)) client.activity.delete(id);
     this.broadcast({ event: 'state', data: state });
   }
-  private snapshot(): State { const state=this.store.state();return {...state,agentActivities:[...this.acp.activities(state.sessions.filter(session=>!session.owner),state.agents??[]),...(this.extensions?.activities()??[])],extensions:this.extensions?.snapshot(),agents:state.agents?.filter(a=>!a.sourceId?.startsWith('ext.')||this.extensionAgents.has(a.id)), ...(this.recoveryReport ? {recovery:this.recoveryReport} : {})}; }
+  private snapshot(): State { const state=this.store.state();return {...state,...(this.workspaceServer?{server:{version:WORKSPACE_SERVER_VERSION,hostname:hostname(),build:workspaceBuildInfo,skills:true as const,...(this.workspaceServer.sshOnly?{maintenance:true as const}:{}),...(this.hosted?{extensionUpload:true as const}:{})}}:{}),agentActivities:[...this.acp.activities(state.sessions.filter(session=>!session.owner),state.agents??[]),...(this.extensions?.activities()??[])],extensions:this.extensions?.snapshot(),agents:state.agents?.filter(a=>!a.sourceId?.startsWith('ext.')||this.extensionAgents.has(a.id)), ...(this.recoveryReport ? {recovery:this.recoveryReport} : {})}; }
   workspaceCorePort() {
     const self=this;
     return {
@@ -439,10 +485,13 @@ export class DaemonServer {
 
   async listen(): Promise<RuntimeInfo> {
     await this.extensions.ready;
-    await new Promise<void>((resolve, reject) => {
-      this.http.once('error', reject);
-      this.http.listen(0, '127.0.0.1', () => { this.http.removeListener('error', reject); resolve(); });
+    const listen=(server:ReturnType<typeof createServer>,port:number,host:string)=>new Promise<void>((resolve,reject)=>{
+      server.once('error',reject);
+      server.listen(port,host,()=>{server.removeListener('error',reject);resolve();});
     });
+    if(this.hosted&&this.workspaceServer)await listen(this.hosted,this.workspaceServer.port,this.workspaceServer.host);
+    try{await listen(this.http,0,'127.0.0.1');}
+    catch(error){this.hosted?.close();throw error;}
     const address = this.http.address();
     if (!address || typeof address === 'string') throw new Error('无法启动本地后台服务');
     const runtime = { version: PROTOCOL_VERSION, pid: process.pid, port: address.port, token: this.token };
@@ -526,8 +575,50 @@ export class DaemonServer {
     const remote=this.remote(endpoint.sessionId,endpoint.runId);
     if(connected)remote.activity.assertAgent(client);else remote.activity.assertManage(client);
   }
+  private workspaceSkills=new SkillManager();
+  private async browseWorkspaceSkills({params:{request}}:Extract<Request,{method:'workspaceSkills'}>){
+    if(!this.workspaceServer)throw new Error('此接口仅用于服务器工作区');
+    const {agentId,projectId}=request.location;
+    const definition=this.snapshot().agents?.find(agent=>agent.id===agentId);
+    if(!definition)throw new Error('请选择服务器上的 Agent');
+    const skills=definition.skills??builtinSkillProviders.find(agent=>agent.id===(definition.integration??agentId))?.skills;
+    if(!skills)throw new Error('此 Agent 未声明 Skill 目录');
+    const project=projectId?this.store.project(projectId):undefined;
+    if(project?.remoteWorkspace)throw new Error('此项目属于另一台 SSH 主机');
+    const parent=project?await realpath(project.path):undefined;
+    const root=skillRoot(skills,parent);
+    // Resolve existing ancestors as well, so an absent Skills directory cannot
+    // hide a symlink from the registered workspace into another directory.
+    if(parent){
+      for(let current=root;;current=path.dirname(current)){
+        try{
+          const relative=path.relative(parent,await realpath(current));
+          if(path.isAbsolute(relative)||relative==='..'||relative.startsWith('..'+path.sep))throw new Error('Skill 目录位于项目之外');
+          break;
+        }catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT'||current===parent)throw error;}
+      }
+    }
+    return this.workspaceSkills.run(root,request,true);
+  }
+
   private async dispatch(request: Request, client: Client): Promise<unknown> {
+    if(this.workspaceServer&&['shutdown','shutdownIdle'].includes(request.method))throw new Error('请通过 Linux 服务管理服务器进程');
+    if(request.method==='workspaceDirectories'){
+      if(!this.workspaceServer)throw new Error('当前后台未启用服务器目录浏览');
+      return workspaceDirectories(request.params.path);
+    }
     if (this.closing&&!['state','stop','shutdown'].includes(request.method)) throw new Error('后台正在退出，请重试退出或停止仍在清理的会话');
+    if(request.method==='workspaceSkills')return this.browseWorkspaceSkills(request);
+    if(request.method==='workspaceMaintenance'){
+      if(!this.workspaceServer?.sshOnly||!client.maintenance)throw new Error('服务端维护仅可通过 SSH 管理连接执行');
+      const jobs=this.extensions.activities().filter(activity=>activity.status==='working'||activity.status==='waiting').length;
+      const activity={terminals:this.live.size+this.starting.size,acp:this.acp.live.size,jobs};
+      if(request.params.action==='status')return activity;
+      if(activity.terminals||activity.acp||jobs||this.recovering||this.historyBusy.size||this.editingProjects.size||this.pendingWork>1)
+        throw new Error('服务端有运行中的终端、ACP 会话或后台任务，请空闲后重试');
+      this.closing=true;
+      return null;
+    }
     if(request.method==='extensions'){
       const p=request.params.request;
       if(p.action==='list')return this.extensions.snapshot();
@@ -1062,7 +1153,7 @@ export class DaemonServer {
       const deadline=setTimeout(()=>{for(const socket of this.clients.keys())socket.terminate();},1000);
       this.ws.close(()=>{clearTimeout(deadline);resolve();});
     });
-    await new Promise<void>(resolve => this.http.close(() => resolve()));
+    await Promise.all([this.http,this.hosted].flatMap(server=>server?[new Promise<void>(resolve=>{server.close(()=>resolve());server.closeAllConnections();})]:[]));
     rmSync(path.join(this.dataDirectory, 'runtime.json'), { force: true });
     this.store.close();
   }

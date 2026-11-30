@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, readFile, readdir, rm } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import { SkillManager, skillMetadata, skillRoot } from '../src/main/skills';
+import { SkillManager, skillMetadata, skillRoot } from '../src/core/skill-files';
 import { agentSkillsSchema, type SkillPage } from '../src/shared/skills';
 import { Store } from '../src/daemon/store';
 const document = '---\nname: test-skill\ndescription: >-\n  A reusable workflow\n  with multiple lines.\n---\n# Steps\n\nRead references/guide.md.\n';

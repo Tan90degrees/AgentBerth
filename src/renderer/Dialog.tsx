@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 
-export function Dialog({ title, children, onClose, busy = false, dirty = false, error = '', returnFocus, variant }: {
-  title: string; children: ReactNode; onClose: () => void; busy?: boolean; dirty?: boolean; error?: string; returnFocus?: HTMLElement | null; variant?: 'acp' | 'acp-wide';
+export function Dialog({ title, children, onClose, busy = false, dirty = false, error = '', returnFocus, variant, busyAction }: {
+  title: string; children: ReactNode; onClose: () => void; busy?: boolean; dirty?: boolean; error?: string; returnFocus?: HTMLElement | null; variant?: 'acp' | 'acp-wide'; busyAction?: ReactNode;
 }) {
   const host = useRef<HTMLElement>(null);
   const [closing, setClosing] = useState(false);
@@ -44,6 +44,7 @@ export function Dialog({ title, children, onClose, busy = false, dirty = false, 
     {confirming ? <div className="discard-confirm"><h3>放弃未保存的修改？</h3><p>填写的内容还没有保存，继续编辑可以保留这些修改。</p><footer><button autoFocus className="primary" onClick={() => setConfirming(false)}>继续编辑</button><button className="danger" onClick={dismiss}>放弃修改</button></footer></div> : <>
       {error && <div className="form-error" role="alert">{error.replace(/^Error: /, '')}</div>}
       <fieldset className="dialog-fields" disabled={busy}>{children}</fieldset>
+      {busyAction}
     </>}
   </section></div>;
 }

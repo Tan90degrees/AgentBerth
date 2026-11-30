@@ -1,11 +1,12 @@
 import { z } from 'zod';
+import { skillReadRequestSchema } from './skills';
 import {DEFAULT_COPY_EXCLUDES} from './isolated-workspaces';
 import { agentSkillsSchema } from './skills';
 import type { AppearanceMode } from './appearance';
 import type { UiPalette } from './ui-palettes';
 import { extensionRequestSchema, type ExtensionSnapshot, type ExtensionRequest } from './extensions';
 import { acpConfigSchema, type AcpSnapshot, type AcpEvent, type AcpTerminal, type AcpNotice } from './acp';
-import { ACP_STREAM_API_VERSION, acpImageChunkSchema, acpMessageSchema, acpMcpServersSchema } from './acp-workbench';
+import { ACP_STREAM_API_VERSION, acpFileAttachmentSchema, acpImageChunkSchema, acpMessageSchema, acpMcpServersSchema } from './acp-workbench';
 
 const copyEntrySchema=z.object({hash:z.string().regex(/^[a-f0-9]{64}$/),size:z.number().int().min(0),mode:z.number().int().min(0).max(511)}).nullable();
 const copyChangeSchema=z.object({path:z.string().min(1).max(1024),kind:z.enum(['added','modified','deleted','blocked']),before:copyEntrySchema,after:copyEntrySchema,conflict:z.boolean(),reason:z.string().max(2000).optional()}).strict();
@@ -141,7 +142,10 @@ export const requestSchema = z.discriminatedUnion('method', [
   z.object({ id, method: z.literal('remoteScreen'), params: z.object(remoteTarget).strict() }),
   z.object({id,method:z.literal('mcpMetrics'),params:z.object({}).strict()}),
   z.object({id,method:z.literal('mcpRecordCall'),params:z.object({callId:id,tool:z.string().min(1).max(80),success:z.boolean()}).strict()}),
+  z.object({id,method:z.literal('workspaceMaintenance'),params:z.object({action:z.enum(['status','stop'])}).strict()}),
+  z.object({id,method:z.literal('workspaceSkills'),params:z.object({request:skillReadRequestSchema}).strict()}),
   z.object({ id, method: z.literal('state'), params: z.object({}).strict() }),
+  z.object({id,method:z.literal('acpFileContext'),params:z.object({sessionId:id,files:z.array(acpFileAttachmentSchema).max(8)}).strict()}),
   z.object({id,method:z.literal('acpSnapshot'),params:z.object({sessionId:id,before:z.number().int().positive().optional(),after:z.number().int().nonnegative().optional(),limit:z.number().int().min(1).max(200).default(100)}).strict()}),
   z.object({id,method:z.literal('acpSend'),params:z.object({sessionId:id,requestId:id,text:z.string().trim().min(1).max(40000)}).strict()}),
   z.object({id,method:z.literal('acpSubmit'),params:z.object({sessionId:id,message:acpMessageSchema,queue:z.boolean().default(false)}).strict()}),
@@ -189,6 +193,7 @@ export const requestSchema = z.discriminatedUnion('method', [
   z.object({ id, method: z.literal('deleteAgent'), params: z.object({ agentId: agentSchema }).strict() }),
   z.object({ id, method: z.literal('probeAgentPlugin'), params: agentDefinitionSchema }),
   z.object({ id, method: z.literal('checkAgentPlugin'), params: z.object({ agentId: agentSchema }).strict() }),
+  z.object({ id, method: z.literal('workspaceDirectories'), params: z.object({ path: z.string().min(1).max(4096).refine(value => !/[\x00-\x1f]/.test(value)).optional() }).strict() }),
   z.object({ id, method: z.literal('shutdownIdle'), params: z.object({}).strict() }),
   z.object({ id, method: z.literal('shutdown'), params: z.object({ restoreOnOpen: z.boolean().default(false) }).strict() }),
   z.object({ id, method: z.literal('restoreWorkspace'), params: z.object({}).strict() }),
@@ -246,7 +251,7 @@ export interface SessionOwner {kind:'superagent';pluginId:string;taskId:string;p
 export interface Session { service?:boolean; owner?:SessionOwner; remote?: RemoteConfig | null; worktreePath?: string | null; id: string; projectId: string; title: string; agent: Agent; command: string; terminal: TerminalConfig | null; createdAt: string; updatedAt: string; nativeSessionId: string | null; transcriptPath: string | null; latestRun: Run | null }
 export interface WindowsPty { backend: 'conpty' | 'winpty'; buildNumber: number }
 export interface WorkspaceRecovery { id: string; status: 'restoring' | 'completed'; total: number; restored: number; resumed: number; skipped: number; errors: {sessionId: string; title: string; message: string}[] }
-export interface State { agentActivities?:import('./pet').AgentActivity[];extensions?:ExtensionSnapshot; recovery?: WorkspaceRecovery; projects: Project[]; sessions: Session[]; agents?: AgentDefinition[]; maxActiveTerminals: number; maxSshTerminals: number; platform: string; windowsPty?: WindowsPty; settings: Settings; apiVersion: number }
+export interface State { server?:import('./workspace-server').WorkspaceServerInfo; agentActivities?:import('./pet').AgentActivity[];extensions?:ExtensionSnapshot; recovery?: WorkspaceRecovery; projects: Project[]; sessions: Session[]; agents?: AgentDefinition[]; maxActiveTerminals: number; maxSshTerminals: number; platform: string; windowsPty?: WindowsPty; settings: Settings; apiVersion: number }
 export interface HistoryMessage { role: 'user' | 'assistant'; text: string; timestamp: string | null }
 export interface History { messages: HistoryMessage[]; nativeSessionId: string | null; path: string | null; warnings: string[] }
 export interface NativeHistoryItem { nativeSessionId: string; title: string; updatedAt: string | null; path: string | null }
@@ -274,7 +279,7 @@ export type ServerEvent =
   | { event: 'remoteTransfer'; data: RemoteTransfer }
   | { event: 'state'; data: State }
   | TerminalEvent
-  | { event: 'connection'; data: { connected: boolean; error?: string } };
+  | { event: 'connection'; data: { connected: boolean; error?: string; workspaceFailure?:import('./workspace-server').WorkspaceFailure } };
 export interface Response { id: string; result?: unknown; error?: string; errorCode?: string; errorDetails?: import('./remote-errors').RemoteErrorDetails }
 export interface RuntimeInfo { version: number; pid: number; port: number; token: string }
 export interface AppInfo { version: string; platform: string; arch: string; osRelease: string; electron: string; node: string; packaged: boolean }
@@ -313,5 +318,9 @@ export interface DesktopApi {
   openProject(path: string): Promise<void>;
   reconnect(): Promise<void>;
   quitDesktop(): Promise<void>;
+  workspaceSsh(request:import('./workspace-server').WorkspaceSshAction):Promise<import('./workspace-server').WorkspaceSshProbe|import('./workspace-server').WorkspaceTarget|undefined>;
+  chooseWorkspaceSshKey():Promise<string|null>;
+  onWorkspaceProvision(listener:(progress:import('./workspace-server').WorkspaceProvisionProgress)=>void):()=>void;
+  workspaceTarget(request: import('./workspace-server').WorkspaceTargetAction): Promise<import('./workspace-server').WorkspaceTarget | string | null>;
   restartBackend(): Promise<void>;
 }

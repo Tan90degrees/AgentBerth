@@ -3,6 +3,7 @@ import { build as buildRenderer } from 'vite';
 import { mkdir, readFile, writeFile, copyFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { zipSync } from 'fflate';
+import { workspaceBuild } from './workspace-build.mjs';
 const require=createRequire(import.meta.url);
 
 async function buildSuperagent(){
@@ -23,6 +24,7 @@ async function buildSuperagent(){
 
 export async function buildBackend() {
   await buildSuperagent();
+  const buildInfo=JSON.stringify(workspaceBuild());
   for (const name of ['main', 'preload', 'daemon']) {
     await build({
       entryPoints: [`src/${name}/index.ts`],
@@ -33,6 +35,7 @@ export async function buildBackend() {
       target: 'node24',
       packages: 'external',
       sourcemap: true,
+      define:{WORKSPACE_BUILD:buildInfo},
     });
   }
   await build({ entryPoints: ['src/mcp/index.ts'], outfile: 'dist/mcp.cjs', bundle: true, platform: 'node', format: 'cjs', target: 'node24', external: ['bufferutil', 'utf-8-validate'] });

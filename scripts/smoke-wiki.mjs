@@ -340,14 +340,30 @@ try {
 
   await until(async () => (await call('editor_drafts')).some(draft => draft.key === 'page:向量检索'), 'draft persisted outside the iframe');
   await page.getByRole('button', { name: '关闭插件视图' }).click();
+  await page.locator('iframe.extension-view').waitFor({ state: 'detached' });
   await knowledge.click();
   const savedDraft = frame.locator('[data-action="restoreEditorDraft"][data-key="page:向量检索"]');
-  await until(async () => await savedDraft.count() > 0, 'draft recovery survives closing the view');
+  await savedDraft.waitFor({ state: 'attached' });
+  await closeNotifications();
   await frame.locator('#draftShelf > details > summary').focus();
   await page.keyboard.press('Enter');
-  await until(async () => await frame.locator('#draftShelf > details').evaluate(node => node.open), 'draft recovery shelf expanded');
-  await savedDraft.click();
-  await until(async () => (await frame.locator('#pageView [data-field="body"]').inputValue()) === md, 'recovered body is complete');
+  await savedDraft.waitFor({ state: 'visible' });
+  await page.evaluate(() => {
+    const reopenedWiki = document.querySelector('iframe.extension-view').contentWindow;
+    window.__wikiDraftRequests = 0;
+    const record = event => {
+      if (event.source === reopenedWiki && event.data?.kind === 'agentberth-plugin-call' && event.data.command === 'editor_draft_download') {
+        window.__wikiDraftRequests++;
+        window.removeEventListener('message', record);
+      }
+    };
+    window.addEventListener('message', record);
+  });
+  await savedDraft.press('Enter');
+  await page.waitForFunction(() => window.__wikiDraftRequests === 1, null, { timeout: 5000 });
+  const recoveredBody = frame.locator('#pageView [data-field="body"]');
+  await recoveredBody.waitFor({ state: 'visible' });
+  assert.equal(await recoveredBody.inputValue(), md, 'recovered body is complete');
   await clickWiki(frame.locator('#pageView [data-action="cancelEdit"]'));
   await clickWiki(frame.locator('[data-action="dialogAccept"]'));
   await clickWiki(frame.locator('[data-action="discardEditorDraft"][data-key="page:向量检索"]'));

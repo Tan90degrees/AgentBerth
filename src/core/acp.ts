@@ -3,7 +3,7 @@ import type { DaemonServer, Client } from '../daemon/server';
 import type { Request } from '../shared/protocol';
 import {discoverAcpAgents,readAcpRegistry,prepareAcpRegistryAgent} from '../daemon/acp-registry';
 import {directory} from '../daemon/paths';
-export const methods=['acpHistory','acpArchive','acpDiscover','acpMcpConfig','acpRegistry','acpRegistryPrepare','acpNativeHistory','acpSubmit','acpQueue','acpImage','acpSnapshot','acpSend','acpCancel','acpPermission','acpElicitation','acpConfigure','acpAuthenticate','acpAuthTerminal','acpLogout','acpProbe','acpOptions','acpTerminal','acpMedia'] as const;
+export const methods=['acpHistory','acpArchive','acpDiscover','acpMcpConfig','acpRegistry','acpRegistryPrepare','acpNativeHistory','acpSubmit','acpQueue','acpImage','acpFileContext','acpSnapshot','acpSend','acpCancel','acpPermission','acpElicitation','acpConfigure','acpAuthenticate','acpAuthTerminal','acpLogout','acpProbe','acpOptions','acpTerminal','acpMedia'] as const;
 export function mount(ctx:Context,server:DaemonServer){
   const host=server.acpCorePort();
   server.registerCoreRoutes(ctx,methods,async(request:Request,_client:Client)=>{
@@ -40,13 +40,14 @@ export function mount(ctx:Context,server:DaemonServer){
     if(!methods.includes(request.method as typeof methods[number])||!('sessionId' in request.params)||typeof request.params.sessionId!=='string')throw new Error('ACP 接口无效');
     const id=request.params.sessionId,session=host.store.session(id);
     if(!host.store.agents().find(agent=>agent.id===session.agent)?.acp||session.remote)throw new Error('此会话未使用 ACP Agent');
-    if(session.owner&&['acpArchive','acpSubmit','acpQueue','acpImage'].includes(request.method))throw new Error('请从原任务管理托管会话');
+    if(session.owner&&['acpArchive','acpSubmit','acpQueue','acpImage','acpFileContext'].includes(request.method))throw new Error('请从原任务管理托管会话');
     switch(request.method){
       case 'acpArchive':return host.acp.archive(id,request.params.archived);
       case 'acpQueue':return host.acp.queue(id,request.params.action,request.params.requestId,request.params.text);
       case 'acpImage':return host.acp.image(request.params);
       case 'acpSubmit':return host.acp.submit(id,request.params.message,request.params.queue);
 
+      case 'acpFileContext':return host.acp.fileContext(id,request.params.files);
       case 'acpSnapshot':return host.acp.snapshot(id,request.params);
       case 'acpMedia':return host.store.acpMedia(id,request.params.mediaId,request.params.offset);
       case 'acpTerminal':return host.acp.terminal(id,request.params.terminalId);

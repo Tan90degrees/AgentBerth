@@ -10,7 +10,9 @@ import { cleanupSmoke } from './smoke-cleanup.mjs';
 const execute=promisify(execFile),packaged=process.argv.includes('--packaged');
 if(packaged&&process.platform!=='win32')throw new Error('Packaged ACP smoke requires Windows');
 const folder=await mkdtemp(path.join(os.tmpdir(),'berth-acp-smoke-')),root=path.join(folder,'project'),fixture=path.join(folder,'agent');
-await mkdir(root);await mkdir(fixture);await mkdir('test-results',{recursive:true});
+await mkdir(root);await mkdir(fixture);
+const skillDir=path.join(root,'.agents','skills','fixture-review');
+await mkdir(skillDir,{recursive:true});await writeFile(path.join(skillDir,'SKILL.md'),'Review checklist from the selected Skill.');await mkdir('test-results',{recursive:true});
 const git=async(...args)=>execute('git',['-c','commit.gpgsign=false','-C',root,...args],{windowsHide:true});
 await git('init','--initial-branch=main');await git('config','user.name','ACP smoke');await git('config','user.email','smoke@example.invalid');await writeFile(path.join(root,'base.txt'),'base');await git('add','.');await git('commit','-m','initial');
 let app,daemonPid,failure;const errors=[];
@@ -55,6 +57,33 @@ try{
   await conversation.getByRole('button',{name:'移除文件 base.txt',exact:true}).waitFor();
   await message.press('Enter');
   await conversation.locator('.conversation-message.user').getByRole('button',{name:'base.txt',exact:true}).waitFor();
+  await reference.click();
+  await fileSearch.fill('.agents/skills');
+  await conversation.locator('.acp-picker-row').filter({hasText:'.agents/skills'}).click();
+  await conversation.locator('.acp-picker-row').filter({hasText:'fixture-review'}).click();
+  await conversation.locator('.acp-picker-row').filter({hasText:'SKILL.md'}).click();
+  const skill=conversation.getByRole('button',{name:'移除文件 .agents/skills/fixture-review/SKILL.md',exact:true});
+  await skill.waitFor();
+  await skill.getByText('附带正文',{exact:true}).waitFor();
+  await conversation.getByRole('button',{name:'发送',exact:true}).click();
+  await conversation.locator('.conversation-message.user').getByRole('button',{name:'.agents/skills/fixture-review/SKILL.md',exact:true}).waitFor();
+  await waitForRpc(sessionId=>window.berth.rpc('acpSnapshot',{sessionId}).then(state=>state.phase==='ready'&&state.events.some(event=>event.kind==='user'&&event.data?.attachments?.some(item=>item.path==='.agents/skills/fixture-review/SKILL.md'))),session.id);
+  const skillCalls=(await readFile(path.join(fixture,'calls.jsonl'),'utf8')).trim().split('\n').map(line=>JSON.parse(line));
+  assert.ok(skillCalls.some(item=>item.method==='prompt'&&item.text.includes('Review checklist from the selected Skill.')),'Fixture received the Skill body in the ACP prompt');
+  await page.evaluate(()=>{localStorage.setItem('berth.appearance','dark');window.dispatchEvent(new StorageEvent('storage',{key:'berth.appearance'}));});
+  for(const label of ['ACP 模型','ACP 会话模式']){
+    const select=conversation.getByLabel(label,{exact:true});
+    await select.click();
+    await conversation.locator('select:open').waitFor();
+    assert.ok(await select.evaluate(element=>{
+      const probe=document.createElement('span');
+      probe.style.background='var(--surface)';element.parentElement.append(probe);
+      const surface=getComputedStyle(probe).backgroundColor;probe.remove();
+      return getComputedStyle(element).appearance==='base-select'&&getComputedStyle(element,'::picker(select)').backgroundColor===surface;
+    }),label+' uses the workbench palette for the picker');
+    await select.press('Escape');
+  }
+  console.log('ACP smoke verified nested Skill references, transmitted contents and dark model/mode menus');
   await conversation.getByRole('button',{name:'对话历史',exact:true}).click();
   const acpHistory=page.getByRole('dialog',{name:'ACP 会话历史',exact:true});
   await acpHistory.getByLabel('搜索 ACP 会话').fill('ACP conversation');
@@ -194,7 +223,27 @@ try{
   await waitForRpc(()=>window.berth.extensions({action:'call',id:'superagent',command:'state'}).then(state=>state.sources[0]?.policy?.enabled));
   const admitted=await page.evaluate(()=>window.berth.extensions({action:'call',id:'example.superagent.source.local',command:'emit',params:{id:'ui-event',threadId:'thread-1',actorId:'alice',title:'Incoming task',text:'Review this request'}}));assert.equal(admitted.accepted,true);await frame.getByRole('button',{name:'任务看板',exact:true}).click();await frame.getByLabel('按管道筛选看板',{exact:true}).selectOption(admitted.deliveries[0].pipelineId);await frame.locator('#boardSummary').filter({hasText:'当前页 1 / 1 项'}).waitFor();assert.equal(await frame.locator('.board-card').count(),1);await frame.getByLabel('按管道筛选看板',{exact:true}).selectOption('');await frame.locator('#boardSummary').filter({hasText:'当前页 '+(expectedBoardIds.length+1)+' / '+(expectedBoardIds.length+1)+' 项'}).waitFor();
   await frame.getByRole('button',{name:/待批准 · 1/}).click();const approval=frame.locator('.approval-card').filter({hasText:'Incoming task'});await approval.waitFor();await page.screenshot({path:`test-results/${packaged?'packaged-':''}superagent-inbox.png`,animations:'disabled'});await approval.getByRole('button',{name:'批准并开始',exact:true}).focus();await approval.getByRole('button',{name:'批准并开始',exact:true}).click();await frame.getByText('没有待批准的请求',{exact:true}).waitFor();await frame.getByRole('button',{name:'查看进行中的任务',exact:true}).click();await frame.locator('.agent-permission-card').waitFor();
-  await frame.getByRole('button',{name:'打开执行会话',exact:true}).click();await conversation.getByRole('button',{name:'允许一次',exact:true}).click();await conversation.getByRole('button',{name:'返回任务并回答',exact:true}).click();await frame.getByRole('button',{name:'确认完成',exact:true}).waitFor();await frame.locator('#replyBox summary').click();await frame.locator('#replyRecipient').filter({hasText:'原请求对话'}).waitFor();await frame.locator('#replyText').fill('Reviewed response from UI');await frame.getByRole('button',{name:'发送回复',exact:true}).click();const sendConfirmation=frame.getByRole('dialog',{name:'确认操作',exact:true});await sendConfirmation.getByText('Reviewed response from UI',{exact:false}).waitFor();await sendConfirmation.getByRole('button',{name:'确认发送',exact:true}).click();await frame.locator('#replyStatus').filter({hasText:'已发送'}).waitFor();
+  await frame.getByRole('button',{name:'打开执行会话',exact:true}).click();
+  await conversation.getByRole('button',{name:'允许一次',exact:true}).click();
+  await conversation.getByRole('button',{name:'返回任务并回答',exact:true}).click();
+  await frame.getByRole('button',{name:'确认完成',exact:true}).waitFor();
+  const closeReplyNotice=page.getByRole('button',{name:'收起通知中心',exact:true});
+  if(await closeReplyNotice.isVisible()){
+    try{await closeReplyNotice.click({timeout:1000});}
+    catch(error){if(error.name!=='TimeoutError'||await closeReplyNotice.isVisible())throw error;}
+  }
+  await frame.locator('#replyBox summary').click();
+  await frame.locator('#replyRecipient').filter({hasText:'原请求对话'}).waitFor();
+  const replyText=frame.locator('#replyText');
+  await replyText.fill('Reviewed response from UI');
+  assert.equal(await replyText.inputValue(),'Reviewed response from UI');
+  const sendReply=frame.getByRole('button',{name:'发送回复',exact:true}).and(frame.locator('#reply:enabled'));
+  await sendReply.focus();
+  await sendReply.press('Enter');
+  const sendConfirmation=frame.getByRole('dialog',{name:'确认操作',exact:true});
+  await sendConfirmation.getByText('Reviewed response from UI',{exact:false}).waitFor();
+  await sendConfirmation.getByRole('button',{name:'确认发送',exact:true}).click();
+  await frame.locator('#replyStatus').filter({hasText:'已发送'}).waitFor();
   await page.locator('.notification-item').filter({hasText:'回复已发送到原渠道'}).waitFor();assert.equal(await frame.locator('#toast').count(),0);await page.getByRole('button',{name:'收起通知中心',exact:true}).click();
   await page.screenshot({path:`test-results/${packaged?'packaged-':''}superagent-source.png`,animations:'disabled'});
   await frame.getByRole('button',{name:'确认完成',exact:true}).click();await frame.locator('#phase').filter({hasText:'已完成'}).waitFor();
@@ -203,7 +252,16 @@ try{
   assert.ok(batchTasks.every(item=>item.accepted),'Batch fixtures must pass the configured pipeline filters');const approveIds=batchTasks.filter(item=>item.title.startsWith('批量批准')).map(item=>item.ticketId);await waitForRpc(ids=>Promise.all(ids.map(id=>window.berth.extensions({action:'call',id:'superagent',command:'get',params:{id}}))).then(values=>values[0].task.phase==='working'&&values[0].execution?.permissions>0&&values[1].task.phase==='queued'&&values[1].task.blockedBy===values[0].task.id),approveIds);await frame.getByLabel('看板任务筛选',{exact:true}).selectOption('active');await frame.locator('.board-card').filter({hasText:'批量批准一'}).waitFor();await frame.getByRole('checkbox',{name:'选择当前页看板任务',exact:true}).check();await frame.getByRole('button',{name:'删除所选',exact:true}).click();await frame.getByRole('dialog',{name:'确认操作',exact:true}).getByRole('button',{name:'停止并删除 2 项',exact:true}).click();await frame.locator('#bulkSummary').filter({hasText:'批量删除：成功 2'}).waitFor();
   await frame.getByLabel('看板任务筛选',{exact:true}).selectOption('approval');await frame.locator('.board-card').filter({hasText:'批量拒绝一'}).waitFor();await frame.getByRole('checkbox',{name:'选择当前页看板任务',exact:true}).check();await page.screenshot({path:`test-results/${packaged?'packaged-':''}superagent-bulk-tasks.png`,animations:'disabled'});await frame.getByRole('button',{name:'拒绝所选（2）',exact:true}).click();await frame.getByRole('dialog',{name:'确认操作',exact:true}).getByRole('button',{name:'拒绝 2 项',exact:true}).click();await frame.locator('#bulkSummary').filter({hasText:'批量拒绝：成功 2'}).waitFor();
   await frame.getByLabel('看板任务筛选',{exact:true}).selectOption('ended');await frame.getByRole('checkbox',{name:'选择看板任务 批量拒绝一',exact:true}).check();await frame.getByRole('checkbox',{name:'选择看板任务 批量拒绝二',exact:true}).check();await frame.getByRole('button',{name:'删除所选',exact:true}).click();await frame.getByRole('dialog',{name:'确认操作',exact:true}).getByRole('button',{name:'删除 2 项',exact:true}).click();await frame.locator('.board-card').filter({hasText:'批量拒绝一'}).waitFor({state:'hidden'});await frame.locator('.board-card').filter({hasText:'批量拒绝二'}).waitFor({state:'hidden'});await frame.getByLabel('看板任务筛选',{exact:true}).selectOption('all');
-  const petSnapshot=await page.evaluate(()=>window.berth.pet({action:'state'}));await page.evaluate(({preferences,id})=>window.berth.pet({action:'save',preferences:{...preferences,autoSwitch:false,selectedSessionId:id}}),{preferences:petSnapshot.preferences,id:petTask.task.sessionId});await page.evaluate(()=>window.berth.pet({action:'showSession'}));await frame.locator('#taskTitle').filter({hasText:'UI Superagent task'}).waitFor();
+  const petSnapshot=await page.evaluate(()=>window.berth.pet({action:'state'}));
+  await page.evaluate(({preferences,id})=>window.berth.pet({action:'save',preferences:{...preferences,autoSwitch:false,selectedSessionId:id}}),{preferences:petSnapshot.preferences,id:petTask.task.sessionId});
+  // The previous iframe can already show this title. Wait for the host-driven
+  // navigation before clicking a ticket in the new task document.
+  const hasPetTaskRoute=view=>view.url().startsWith('agentberth-plugin://view/superagent/')&&new URL(view.url()).searchParams.get('task')===task.id;
+  await Promise.all([
+    page.frames().some(hasPetTaskRoute)?undefined:page.waitForEvent('framenavigated',{predicate:hasPetTaskRoute,timeout:20000}),
+    page.evaluate(()=>window.berth.pet({action:'showSession'})),
+  ]);
+  await frame.locator('#taskTitle').filter({hasText:'UI Superagent task'}).waitFor();
   await frame.locator('.task-menu > summary').click();await frame.locator('.ticket').filter({hasText:'Clarification roundtrip'}).click();await frame.locator('#taskTitle').filter({hasText:'Clarification roundtrip'}).waitFor();assert.equal(await frame.locator('.task-menu[open]').count(),0,'Task operation menu must close when switching tasks');assert.equal(await frame.locator('.task-confirm').count(),0);
   await frame.locator('.ticket').filter({hasText:'UI Superagent task'}).click();await frame.locator('#taskTitle').filter({hasText:'UI Superagent task'}).waitFor();await frame.locator('.task-menu > summary').click();await frame.getByRole('button',{name:'删除任务',exact:true}).click();await frame.getByRole('dialog',{name:'确认操作',exact:true}).getByRole('button',{name:'取消',exact:true}).click();assert.equal(await frame.locator('.task-menu[open]').count(),0,'Cancelling deletion must not leave the operation menu open');
   await frame.locator('.task-menu > summary').click();await frame.getByRole('button',{name:'删除任务',exact:true}).click();await frame.getByRole('dialog',{name:'确认操作',exact:true}).getByRole('button',{name:'删除任务',exact:true}).click();await waitForRpc(id=>window.berth.extensions({action:'call',id:'superagent',command:'tasks',params:{filter:'all'}}).then(value=>!value.tasks.some(task=>task.id===id)),task.id);await frame.locator('.ticket').filter({hasText:'UI Superagent task'}).waitFor({state:'hidden'});
