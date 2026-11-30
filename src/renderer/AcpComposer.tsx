@@ -77,7 +77,7 @@ export function AcpComposer({session,snapshot,ready,enhanced,richMedia,onError,o
     return ()=>{current=false;};
   },[fileKey,canPreview]);
   const currentCheck=canPreview&&fileCheck?.key===fileKey?fileCheck:undefined;
-  const hasUnreadableFiles=!!hasUnreadableFiles;
+  const hasUnreadableFiles=!!currentCheck?.files?.some(file=>file.status==='unreadable');
   const attachmentCount=draft.files.length+images.length;
   const canEdit=ready&&(!enhanced||imagesLoaded)&&!pending&&snapshot?.phase!=='disconnected'&&snapshot?.phase!=='error';
   const canSend=canEdit&&!hasUnreadableFiles&&!!(draft.text.trim()||attachmentCount)&&(snapshot?.phase==='ready'||enhanced&&running);
