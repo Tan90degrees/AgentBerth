@@ -1,6 +1,6 @@
 import { createHash, X509Certificate } from 'node:crypto';
 import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { serverTokenPattern, workspaceServerAddress, type WorkspaceConnection, type WorkspaceEndpoint, type WorkspaceSshEndpoint, type WorkspaceSshSettings, type WorkspaceTarget } from '../shared/workspace-server';
+import { serverTokenPattern, workspaceServerAddress, type WorkspaceConnection, type WorkspaceEndpoint, type WorkspaceSshEndpoint, type WorkspaceSshSettings, type WorkspaceTarget, type WorkspaceSavedTarget } from '../shared/workspace-server';
 import {sshWorkspaceAddress, sshWorkspaceEndpoint, sshWorkspaceSecrets, workspaceSshSettings} from './workspace-ssh-config';
 
 interface Vault {
@@ -9,7 +9,7 @@ interface Vault {
   encryptString(value: string): Buffer;
   decryptString(value: Buffer): string;
 }
-type Saved = { address: string; active: boolean; ca?: string; secret?: string; ssh?:WorkspaceSshSettings };
+type Saved = { address: string; name: string; ca?: string; secret?: string; ssh?:WorkspaceSshSettings };
 
 export function workspaceKey(address?: string): string {
   return address ? createHash('sha256').update(address).digest('hex').slice(0, 32) : '';
@@ -27,35 +27,48 @@ export function workspaceCertificate(value?: string): string | undefined {
 
 export class WorkspaceTargets {
   private current?: WorkspaceConnection;
-  private saved?: Saved;
+  private saved = new Map<string,Saved>();
+  private recent?: string;
   constructor(private file: string, private vault: Vault) {}
 
   load() {
+    this.current=undefined;
+    this.saved.clear();
+    this.recent=undefined;
     try {
       const value=JSON.parse(readFileSync(this.file,'utf8'));
-      const ssh=value.ssh===undefined?undefined:workspaceSshSettings.parse(value.ssh);
-      const address=ssh?sshWorkspaceAddress(ssh):workspaceServerAddress(value.address);
-      const saved:Saved={address,active:value.active===true,ca:ssh?undefined:workspaceCertificate(value.ca),
-        secret:typeof value.secret==='string'&&value.secret.length<=32768?value.secret:undefined,ssh};
-
-      this.saved=saved;
-      if(saved.active&&saved.secret)this.current=ssh?this.sshEndpoint(ssh):this.endpoint(address,undefined,undefined);
-    } catch { this.current=undefined; }
+      const profiles=Array.isArray(value.profiles)?value.profiles:[value];
+      for(const raw of profiles){
+        try{
+          const ssh=raw.ssh===undefined?undefined:workspaceSshSettings.parse(raw.ssh);
+          const address=ssh?sshWorkspaceAddress(ssh):workspaceServerAddress(raw.address);
+          const name=typeof raw.name==='string'?raw.name.trim().slice(0,80):'';
+          this.saved.set(address,{address,name,ssh,ca:ssh?undefined:workspaceCertificate(raw.ca),
+            secret:typeof raw.secret==='string'&&raw.secret.length<=32768?raw.secret:undefined});
+        }catch{/* A damaged record does not hide other saved servers. */}
+      }
+      this.recent=this.saved.has(value.recent)?value.recent:[...this.saved.keys()].at(-1);
+      const address=Array.isArray(value.profiles)?value.active:value.active===true?this.recent:undefined;
+      const active=this.saved.get(address);
+      if(active?.secret)this.current=active.ssh?this.sshEndpoint(active.ssh):this.endpoint(active.address);
+    }catch{/* A missing vault or profile is recovered through the connection editor. */}
   }
 
   get active() { return this.current; }
+  get name() { return this.current&&this.saved.get(this.current.address)?.name; }
 
   state(): WorkspaceTarget {
-    const direct=this.current&&'token' in this.current?this.current:undefined;
-    const ssh=this.current&&'ssh' in this.current?this.current.ssh:this.saved?.ssh;
-    return {address:this.current?.address,recentAddress:this.saved?.address,
-      savedToken:!!this.saved?.secret&&!this.saved.ssh,hasCertificate:!!(direct?.ca??this.saved?.ca),ssh,savedSsh:!!this.saved?.ssh&&!!this.saved.secret};
-
+    const profiles:WorkspaceSavedTarget[]=[...this.saved.values()].map(({address,name,ssh,secret,ca})=>({
+      address,name,ssh,savedToken:!!secret&&!ssh,savedSsh:!!secret&&!!ssh,hasCertificate:!!ca,
+    }));
+    const selected=profiles.find(profile=>profile.address===(this.current?.address??this.recent));
+    return {profiles,address:this.current?.address,recentAddress:this.recent,savedToken:!!selected?.savedToken,
+      hasCertificate:!!selected?.hasCertificate,ssh:selected?.ssh,savedSsh:selected?.savedSsh};
   }
 
   endpoint(input:string,token?:string,certificate?:string): WorkspaceEndpoint {
     const address=workspaceServerAddress(input);
-    const saved=this.saved?.address===address?this.saved:undefined;
+    const saved=this.saved.get(address);
     const active=this.current?.address===address&&'token' in this.current?this.current:undefined;
     let credential=token?.trim()||active?.token;
     if(!credential&&saved?.secret&&this.safe()){
@@ -71,7 +84,8 @@ export class WorkspaceTargets {
   sshEndpoint(settings:WorkspaceSshSettings,password?:string,passphrase?:string):WorkspaceSshEndpoint{
     const address=sshWorkspaceAddress(settings);
     const active=this.current?.address===address&&'ssh' in this.current?this.current:undefined;
-    const saved=this.saved?.address===address&&this.saved.ssh?.authentication===settings.authentication&&this.saved.ssh?.keyPath===settings.keyPath?this.saved:undefined;
+    const profile=this.saved.get(address);
+    const saved=profile?.ssh?.authentication===settings.authentication&&profile.ssh.keyPath===settings.keyPath?profile:undefined;
     const reuse=active?.ssh.authentication===settings.authentication&&active.ssh.keyPath===settings.keyPath?active:undefined;
     let secret:ReturnType<typeof sshWorkspaceSecrets.parse>={};
     if(saved?.secret&&this.safe()&&!password&&!passphrase){
@@ -81,25 +95,42 @@ export class WorkspaceTargets {
     return sshWorkspaceEndpoint(settings,password||reuse?.password||secret.password,passphrase||reuse?.passphrase||secret.passphrase);
   }
 
-  select(endpoint: WorkspaceConnection | undefined, remember = false, forget = false) {
+  select(endpoint: WorkspaceConnection | undefined, remember = false, forget = false, name?:string) {
+    const profiles=new Map(this.saved);
+    let recent=this.recent;
     if(endpoint){
       this.checkRemember(remember);
       const value='ssh' in endpoint?JSON.stringify({password:endpoint.password,passphrase:endpoint.passphrase}):endpoint.token;
       const secret=remember?this.vault.encryptString(value).toString('base64'):undefined;
-      this.save({address:endpoint.address,secret,active:remember,...('ssh' in endpoint?{ssh:endpoint.ssh}:{ca:endpoint.ca})});
-    }else if(forget){
-      rmSync(this.file,{force:true});
-      this.saved=undefined;
-    }else if(this.saved)this.save({...this.saved,active:false});
+      const address=endpoint.address;
+      profiles.delete(address);
+      profiles.set(address,{address,secret,name:name?.trim()??this.saved.get(address)?.name??'',...('ssh' in endpoint?{ssh:endpoint.ssh}:{ca:endpoint.ca})});
+      recent=address;
+    }else if(forget&&recent){
+      profiles.delete(recent);
+      recent=[...profiles.keys()].at(-1);
+    }
+    this.save(profiles,recent,remember?endpoint?.address:undefined);
     this.current=endpoint;
+  }
+
+  forget(address:string){
+    if(this.current?.address===address)throw new Error('请先切换工作区再删除当前连接');
+    const profiles=new Map(this.saved);profiles.delete(address);
+    const recent=this.recent===address?[...profiles.keys()].at(-1):this.recent;
+    const active=this.current&&profiles.get(this.current.address)?.secret?this.current.address:undefined;
+    this.save(profiles,recent,active);
   }
 
   checkRemember(remember:boolean){if(remember&&!this.safe())throw new Error('当前系统没有安全凭据存储，请取消记住凭据');}
   private safe(){return this.vault.isEncryptionAvailable()&&this.vault.getSelectedStorageBackend?.()!=='basic_text';}
-  private save(value:Saved){
-    const file=this.file+'.tmp';
-    writeFileSync(file,JSON.stringify(value),{mode:0o600});
-    renameSync(file,this.file);
-    this.saved=value;
+  private save(profiles:Map<string,Saved>,recent?:string,active?:string){
+    if(profiles.size){
+      const file=this.file+'.tmp';
+      writeFileSync(file,JSON.stringify({profiles:[...profiles.values()],recent,active}),{mode:0o600});
+      renameSync(file,this.file);
+    }else rmSync(this.file,{force:true});
+    this.saved=profiles;
+    this.recent=recent;
   }
 }

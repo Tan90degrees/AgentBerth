@@ -45,9 +45,11 @@ try{
     await form.getByLabel('服务器 IP 或主机名').fill('127.0.0.1');
     await form.getByLabel('SSH 端口').fill(String(ssh.port));
     await form.getByLabel('SSH 用户名').fill(testUsername);
+    await form.getByLabel('连接名称').fill('构建节点');
     await form.getByLabel('SSH 密码').fill(testPassword);
     await form.getByRole('button',{name:'探测服务器'}).click();
     await form.getByText(status,{exact:true}).waitFor();
+    await form.getByText('桌面端',{exact:true}).waitFor();
     if(status==='未部署')await page.screenshot({path:'test-results/server-ssh-probe.png'});
     const next=app.waitForEvent('window',{timeout:90000});
     await form.getByRole('button',{name:action}).click().catch(error=>{if(!page.isClosed())throw error;});
@@ -55,6 +57,7 @@ try{
     await page.getByRole('button',{name:'添加第一个项目'}).waitFor();
     assert.match(new URL(page.url()).searchParams.get('server'),/^ssh:\/\/127\.0\.0\.1:/);
     assert.ok((await page.evaluate(()=>window.berth.rpc('state'))).server);
+    assert.equal(new URL(page.url()).searchParams.get('workspaceName'),'构建节点');
   }
   await connect('未部署','部署并进入');
   const pid=JSON.parse(await readFile(runtime,'utf8')).pid;
@@ -66,6 +69,7 @@ try{
   assert.equal(await card.getByRole('alert').count(),0);
   assert.ok((await page.evaluate(()=>window.berth.extensions({action:'list'}))).plugins.some(plugin=>plugin.manifest.id==='example.server-smoke'));
   await page.getByRole('button',{name:'切换工作区'}).click();
+  await page.getByLabel('已保存的工作区').locator('option:checked').filter({hasText:'构建节点'}).waitFor({state:'attached'});
   const localWindow=app.waitForEvent('window');
   await page.getByRole('button',{name:'返回本机'}).click().catch(error=>{if(!page.isClosed())throw error;});
   page=await localWindow;

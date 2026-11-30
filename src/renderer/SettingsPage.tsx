@@ -10,7 +10,8 @@ import { McpSettings } from './RemoteTerminal';
 import { filterSettings, settingsCatalog, settingsCategories, type SettingsCategory, type SettingsEntry } from './settings-catalog';
 import { readStored, saveStored } from './storage';
 
-export function SettingsPage({ projects, currentProjectId, connected, apiVersion, agents, settings, draft, onChange, onDiscard, conflict, onError, error, platform, disabled, busy, restartDisabled, onSave, onRestart, running }: {
+export function SettingsPage({ remote=false, remoteSkills=false, projects, currentProjectId, connected, apiVersion, agents, settings, draft, onChange, onDiscard, conflict, onError, error, platform, disabled, busy, restartDisabled, onSave, onRestart, running }: {
+  remote?: boolean; remoteSkills?: boolean;
   projects: import('../shared/protocol').Project[]; currentProjectId?: string;
   connected: boolean; apiVersion: number; agents: AgentDefinition[];
   settings: Settings; draft: Settings; onChange: (value: Settings) => void; onDiscard: () => void; conflict: boolean; onError: (error: string) => void; error: string;
@@ -86,7 +87,7 @@ export function SettingsPage({ projects, currentProjectId, connected, apiVersion
             {!activeAgents.some(agent=>agent.id===draft.defaultAgent)&&draft.defaultAgent!=='shell'&&<option value={draft.defaultAgent}>已停用的 Agent（保留原设置）</option>}
             <option value="shell">普通终端</option>{activeAgents.map(agent=><option key={agent.id} value={agent.id}>{agent.name}</option>)}
           </select></label>{/* Agent 接入能力由工作台提供；Codex、Claude Code、OpenCode 和自定义 Agent 各自通过插件接入。 */}</>)}
-          {item('skills', <SkillManager agents={agents} projects={projects} currentProjectId={currentProjectId} />)}
+          {item('skills', remote&&!remoteSkills?<section className="settings-card"><h2>服务器 Skills</h2><p>更新服务端后可浏览 Skills。</p></section>:<SkillManager readOnly={remote} agents={agents} projects={projects} currentProjectId={currentProjectId} />)}
           {item('preview', <PreviewSettings />)}
           {item('ssh-limit', <><label>SSH 会话上限<input aria-label="SSH 会话上限" type="number" min={1} max={TERMINAL_LIMIT_MAX} required value={draft.maxSshTerminals} disabled={disabled} onChange={event=>change({...draft,maxSshTerminals:Number(event.target.value)})}/></label>{/* 与本机终端独立计数；降低上限不会停止已有 SSH 会话。 */}</>)}
           {item('connections', <SshConnections disabled={!connected} onError={onError} />)}

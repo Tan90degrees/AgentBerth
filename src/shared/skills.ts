@@ -25,6 +25,7 @@ export const skillRequestSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('save'), location: skillLocationSchema, name, enabled: z.boolean(), content: z.string().max(262144) }).strict(),
 ]);
 export type SkillLocation = z.infer<typeof skillLocationSchema>;
+export const skillReadRequestSchema=z.discriminatedUnion('action',[skillRequestSchema.options[0],skillRequestSchema.options[1]]);
 export type SkillRequest = z.infer<typeof skillRequestSchema>;
 export interface SkillItem { folder: string; name: string; description: string; enabled: boolean; path: string; error?: string; linked?: boolean }
 export interface SkillPage { root: string; items: SkillItem[]; warnings: string[] }

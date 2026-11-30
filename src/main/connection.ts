@@ -47,10 +47,11 @@ export class DaemonConnection {
   static open(runtime: RuntimeInfo,onEvent: (event: ServerEvent) => void): Promise<DaemonConnection>{
     return this.openSocket('ws://127.0.0.1:'+runtime.port+'/rpc',runtime.token,onEvent);
   }
-  static async openWorkspace(endpoint:WorkspaceEndpoint,onEvent:(event:ServerEvent)=>void, tunnel?:Duplex){
+  static async openWorkspace(endpoint:WorkspaceEndpoint,onEvent:(event:ServerEvent)=>void, tunnel?:Duplex,validate=true){
     const address=workspaceServerAddress(endpoint.address);
     if(!serverTokenPattern.test(endpoint.token))throw new Error('服务器令牌格式无效');
     const connection=await this.openSocket(address+'/rpc',endpoint.token,onEvent,endpoint.ca,true,tunnel);
+    if(!validate)return connection;
     try{
       const state=await connection.rpc<State>('state');
       if(state.server?.version!==WORKSPACE_SERVER_VERSION||state.apiVersion!==API_VERSION)

@@ -13,17 +13,18 @@ import { PetMonitor } from './pet-monitor';
 import { statSync, writeFileSync } from 'node:fs';
 import { petHookConfiguration, petHookSetupGuide } from './pet-config';
 import { installAgentHook, integrationRoot } from './agent-integration';
-import { SkillManager, skillRoot } from './skills';
-import { builtinSkillProviders, skillRequestSchema } from '../shared/skills';
+import { SkillManager, skillRoot } from '../core/skill-files';
+import { builtinSkillProviders, skillReadRequestSchema, skillRequestSchema } from '../shared/skills';
 import { SshVault } from './ssh-vault';
-import { sshConnectionSchema, sshSecretSchema, type SshChallenge, type SshWindowState } from '../shared/protocol';
+import { API_VERSION, sshConnectionSchema, sshSecretSchema, type SshChallenge, type SshWindowState } from '../shared/protocol';
 import { TerminalSubscriptions } from './terminal-subscriptions';
 import { WorkspaceProvision } from './workspace-provision';
 import { uploadWorkspaceExtension } from './workspace-extension';
 import { WorkspaceSshHosts } from './workspace-ssh-hosts';
 import { workspaceSshSettings } from './workspace-ssh-config';
 import { WorkspaceTargets,workspaceCertificate,workspaceKey } from './workspace-target';
-import type { WorkspaceConnection, WorkspaceProvisionProgress } from '../shared/workspace-server';
+import { WORKSPACE_SERVER_VERSION, workspaceFailureKind, type WorkspaceConnection, type WorkspaceProvisionProgress } from '../shared/workspace-server';
+import { workspaceBuildInfo } from '../shared/workspace-build';
 import { z } from 'zod';
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, screen, nativeImage, nativeTheme, safeStorage, shell, Tray, protocol,net } from 'electron';
 import path from 'node:path';
@@ -64,6 +65,7 @@ let quitting = false;
 let quitReady = false;
 let exitPromise: Promise<void> | null = null;
 let reconnectTimer: NodeJS.Timeout | null = null;
+let reconnectAt: number | undefined;
 let restarting = false;
 let changingWorkspace = false;
 let reconnectDelay=2000;
@@ -105,7 +107,7 @@ const workspaceSshHosts=new WorkspaceSshHosts(path.join(dataDirectory,'workspace
 const workspaceProvision=new WorkspaceProvision(
   (target,fingerprint,interactive)=>workspaceSshHosts.verify(target,fingerprint,interactive),
   app.isPackaged?path.join(resourceRoot,'server-deploy'):path.join(resourceRoot,'release'),
-  app.getVersion(),
+  app.getVersion(),workspaceBuildInfo,
 );
 const vaults=new Map<string,SshVault>();
 function workspaceSshVault(){
@@ -141,8 +143,8 @@ else {
       const state = await connection!.rpc<import('../shared/protocol').State>('state');
       if (!workspaceTargets.active&&state.apiVersion >= 40 && extensionEnabled(state.extensions,'workspace')) await connection!.rpc('restoreWorkspace');
     } catch (error) {
+      if(workspaceTargets.active&&workspaceFailureKind(error)==='network')scheduleWorkspaceReconnect();
       emit({event:'connection',data:{connected:false,error:String(error)}});
-      if(workspaceTargets.active&&canRetryWorkspace(error))scheduleWorkspaceReconnect();
     }
   });
 }
@@ -225,7 +227,15 @@ function emit(event: ServerEvent) {
   }
   if (event.event === 'connection') {
     pet?.connection(event.data.connected);
-    if (!event.data.connected) syncPetMonitor(false);
+    if (!event.data.connected) {
+      syncPetMonitor(false);
+      if (!event.data.error && !quitting && !restarting && !exitPromise) {
+        connection = null;
+        scheduleWorkspaceReconnect();
+      }
+      if(workspaceTargets.active)event={...event,data:{...event.data,
+        workspaceFailure:{kind:workspaceFailureKind(event.data.error),retryAt:reconnectTimer?reconnectAt:undefined}}};
+    }
   }
   if (event.event === 'sshChallenge') { void answerSshChallenge(event.data); return; }
   if (event.event === 'state') remoteSessionIds = new Set(event.data.sessions.filter(session => session.remote).map(session => session.id));
@@ -238,24 +248,18 @@ function emit(event: ServerEvent) {
       target.webContents.send('berth:event', { event: 'terminalActivity', data: { sessionId, runId, seq } });
     } else if ((event.event !== 'output' && event.event !== 'resize') || (visible && subscribed)) target.webContents.send('berth:event', event);
   }
-  if (event.event === 'connection' && !event.data.connected && !event.data.error && !quitting && !restarting && !exitPromise) {
-    connection = null;
-    scheduleWorkspaceReconnect();
-  }
-}
-function canRetryWorkspace(error:unknown){
-  return !/401|证书|不兼容|SSH 主机|SSH 登录失败|服务器服务已停止/.test(String(error));
 }
 function scheduleWorkspaceReconnect(){
   if(reconnectTimer||quitting||restarting||changingWorkspace)return;
+  reconnectAt=Date.now()+reconnectDelay;
   reconnectTimer=setTimeout(()=>{
     reconnectTimer=null;
     void reconnect().catch(error=>{
-      emit({event:'connection',data:{connected:false,error:String(error)}});
-      if(workspaceTargets.active&&canRetryWorkspace(error)){
+      if(workspaceTargets.active&&workspaceFailureKind(error)==='network'){
         reconnectDelay=Math.min(30000,reconnectDelay*2);
         scheduleWorkspaceReconnect();
       }
+      emit({event:'connection',data:{connected:false,error:String(error)}});
     });
   },reconnectDelay);
 }
@@ -289,7 +293,7 @@ async function connectWorkspace(){
   }catch(error){candidate.close(true);throw error;}
 }
 async function switchWorkspace(endpoint:WorkspaceConnection|undefined,remember=false,forget=false,
-    ssh?:{id:string;progress:(value:WorkspaceProvisionProgress)=>void}){
+    ssh?:{id:string;progress:(value:WorkspaceProvisionProgress)=>void;upgrade?:boolean},name?:string){
   if(changingWorkspace||restarting||quitting)throw new Error('当前正在切换或退出，请稍后重试');
   changingWorkspace=true;
   let candidate:DaemonConnection|undefined;
@@ -298,12 +302,12 @@ async function switchWorkspace(endpoint:WorkspaceConnection|undefined,remember=f
     workspaceTargets.checkRemember(remember);
     if(ssh){
       let routed:DaemonConnection|undefined;
-      const activated=await workspaceProvision.activate(ssh.id,event=>{if(routed===connection)emit(event);},ssh.progress);
+      const activated=await workspaceProvision.activate(ssh.id,event=>{if(routed===connection)emit(event);},ssh.progress,ssh.upgrade);
       endpoint=activated.endpoint;routed=candidate=activated.connection;
     }else candidate=await openWorkspace(endpoint);
     const state=await prepareWorkspace(candidate);
     if(!candidate.connected||quitting)throw new Error('后台连接已断开');
-    workspaceTargets.select(endpoint,remember,forget);
+    workspaceTargets.select(endpoint,remember,forget,name);
     if(reconnectTimer){clearTimeout(reconnectTimer);reconnectTimer=null;}
     connection?.close(true);
     terminalSubscriptions=createTerminalSubscriptions(++workspaceGeneration);
@@ -356,7 +360,7 @@ function secureWindow(target: BrowserWindow, detached = false) {
       void connection.rpc('state').then(data => { if (!target.isDestroyed()) target.webContents.send('berth:event', { event: 'state', data }); }).catch(() => {});
     }
   });
-  const query: Record<string,string> = workspaceTargets.active?{server:workspaceTargets.active.address}:{};
+  const query: Record<string,string> = workspaceTargets.active?{server:workspaceTargets.active.address,workspaceName:workspaceTargets.name??''}:{};
   if (detached) query.view = 'ssh';
   if (themedTitleBar) query.titleBar = String(titleBarHeight);
   const developmentUrl = process.env.AGENTBERTH_DEV_URL;
@@ -646,7 +650,7 @@ ipcMain.handle('berth:sshWindow', async (event, action: unknown, sessionId: unkn
 });
 ipcMain.handle('berth:rpc', async (event, method: Method, params: Record<string, unknown>) => {
   trusted(event);
-  if (quitting || method === 'shutdown' || method === 'shutdownIdle' || ['terminalAppearance','restoreWorkspace','registerSshProvider','sshChallengeReply','sampleAccelerators','saveSshConnection','deleteSshConnection','remoteOpen','nativeSessionDetected'].includes(method)) throw new Error('请从托盘退出应用，或在设置中更新后台');
+  if (quitting || method === 'shutdown' || method === 'shutdownIdle' || method === 'workspaceMaintenance' || ['terminalAppearance','restoreWorkspace','registerSshProvider','sshChallengeReply','sampleAccelerators','saveSshConnection','deleteSshConnection','remoteOpen','nativeSessionDetected'].includes(method)) throw new Error('请从托盘退出应用，或在设置中更新后台');
   const request = requestSchema.safeParse({ id: randomUUID(), method, params });
   if (!request.success) throw new Error('请求参数无效');
   if (connecting) await connecting;
@@ -722,7 +726,11 @@ const skillManager = new SkillManager();
 ipcMain.handle('berth:skills', async (event, input: unknown) => {
   requireExtension('agents');
   trusted(event);
-  if(workspaceTargets.active)throw new Error('请在服务器终端管理 Agent Skills');
+  if(workspaceTargets.active){
+    if(!desktopState?.server?.skills)throw new Error('更新服务端后可浏览服务器 Skills');
+    if(!connection?.connected)throw new Error('服务器连接已断开');
+    return connection.rpc('workspaceSkills',{request:skillReadRequestSchema.parse(input)});
+  }
   const request = skillRequestSchema.parse(input);
   if(['codex','claude','opencode','pi'].includes(request.location.agentId))requireExtension('agent.'+request.location.agentId);
   let projectPath: string | undefined;
@@ -758,7 +766,17 @@ ipcMain.handle('berth:openProject', async (event, folder: string) => {
   const error = await shell.openPath(folder);
   if (error) throw new Error(error);
 });
-ipcMain.handle('berth:reconnect', async event => { trusted(event); if (!connection) await reconnect(); });
+ipcMain.handle('berth:reconnect', async event => {
+  trusted(event);
+  if(connection?.connected)return;
+  if(reconnectTimer){clearTimeout(reconnectTimer);reconnectTimer=null;}
+  try{await reconnect();}
+  catch(error){
+    if(workspaceTargets.active&&workspaceFailureKind(error)==='network')scheduleWorkspaceReconnect();
+    emit({event:'connection',data:{connected:false,error:String(error)}});
+    throw error;
+  }
+});
 ipcMain.handle('berth:quitDesktop', event => { trusted(event); quitDesktopOnly(); });
 ipcMain.handle('berth:restart', async event => {
   trusted(event);
@@ -804,17 +822,48 @@ ipcMain.handle('berth:pluginPrompt', async (event, folder?: string,topic?:unknow
   return developmentPrompt(readFileSync(path.join(resourceRoot, 'docs', 'CORDIS_PLUGIN_DEVELOPMENT.md'), 'utf8'), folder);
 });
 
+const directWorkspaceFields={address:z.string().max(2048),token:z.string().max(128).optional(),ca:z.string().max(65536).optional()};
 const workspaceTargetRequest=z.discriminatedUnion('action',[
   z.object({action:z.literal('state')}).strict(),
   z.object({action:z.literal('certificate')}).strict(),
   z.object({action:z.literal('local'),forget:z.boolean().optional()}).strict(),
-  z.object({action:z.literal('connect'),address:z.string().max(2048),token:z.string().max(128).optional(),ca:z.string().max(65536).optional(),remember:z.boolean()}).strict(),
+  z.object({action:z.literal('forget'),address:z.string().max(2048)}).strict(),
+  z.object({action:z.literal('start')}).strict(),
+  z.object({action:z.literal('check'),...directWorkspaceFields}).strict(),
+  z.object({action:z.literal('connect'),...directWorkspaceFields,name:z.string().max(80).optional(),remember:z.boolean()}).strict(),
 ]);
 ipcMain.handle('berth:workspaceTarget',async(event,raw:unknown)=>{
   trusted(event);
   if(event.sender!==window?.webContents)throw new Error('请在主窗口切换工作区');
   const request=workspaceTargetRequest.parse(raw);
-  if(request.action==='state')return workspaceTargets.state();
+  if(request.action==='state')return {...workspaceTargets.state(),desktopBuild:workspaceBuildInfo,server:desktopState?.server};
+  if(request.action==='check'){
+    const endpoint=workspaceTargets.endpoint(request.address,request.token,request.ca);
+    const probe=await DaemonConnection.openWorkspace(endpoint,()=>{},undefined,false);
+    try{
+      const state=await probe.rpc<import('../shared/protocol').State>('state');
+      if(!state.server)throw new Error('目标进程不是 AgentBerth 服务端');
+      return {...workspaceTargets.state(),desktopBuild:workspaceBuildInfo,server:state.server,
+        compatible:state.apiVersion===API_VERSION&&state.server.version===WORKSPACE_SERVER_VERSION};
+    }finally{probe.close(true);}
+  }
+  if(request.action==='forget'){
+    if(changingWorkspace)throw new Error('请等待当前工作区切换完成');
+    workspaceTargets.forget(request.address);
+    return workspaceTargets.state();
+  }
+  if(request.action==='start'){
+    const endpoint=workspaceTargets.active;
+    if(!endpoint||!('ssh' in endpoint))throw new Error('请在服务器上启动 AgentBerth 服务');
+    if(changingWorkspace||restarting||quitting)throw new Error('请等待当前工作区切换完成');
+    const probe=await workspaceProvision.inspect(endpoint);
+    if(probe.status==='missing'){
+      workspaceProvision.discard(probe.id);
+      throw new Error('请打开工作区连接并部署服务端');
+    }
+    trusted(event);
+    return switchWorkspace(undefined,!!workspaceTargets.state().savedSsh,false,{id:probe.id,progress:()=>{}},workspaceTargets.name);
+  }
   if(request.action==='certificate'){
     const result=await dialog.showOpenDialog(window!,{title:'选择服务器 CA 证书',properties:['openFile'],filters:[{name:'PEM 证书',extensions:['pem','crt','cer']}]});
     if(result.canceled)return null;
@@ -825,12 +874,13 @@ ipcMain.handle('berth:workspaceTarget',async(event,raw:unknown)=>{
   }
   if(request.action==='local'){workspaceProvision.discard();return switchWorkspace(undefined,false,request.forget);}
   workspaceProvision.discard();
-  return switchWorkspace(workspaceTargets.endpoint(request.address,request.token,request.ca),request.remember);
+  return switchWorkspace(workspaceTargets.endpoint(request.address,request.token,request.ca),request.remember,false,undefined,request.name);
 });
 
 const workspaceSshRequest=z.discriminatedUnion('action',[
   z.object({action:z.literal('probe'),settings:workspaceSshSettings,password:z.string().max(4096).optional(),passphrase:z.string().max(4096).optional()}).strict(),
-  z.object({action:z.literal('activate'),id:z.uuid(),remember:z.boolean()}).strict(),
+  z.object({action:z.literal('activate'),id:z.uuid(),remember:z.boolean(),name:z.string().max(80).optional(),upgrade:z.boolean().optional()}).strict(),
+  z.object({action:z.literal('cancel')}).strict(),
   z.object({action:z.literal('discard'),id:z.uuid()}).strict(),
 ]);
 ipcMain.handle('berth:workspaceSshKey',async event=>{
@@ -845,6 +895,7 @@ ipcMain.handle('berth:workspaceSsh',async(event,raw:unknown)=>{
   const parsed=workspaceSshRequest.safeParse(raw);
   if(!parsed.success)throw new Error(parsed.error.issues[0]?.message??'SSH 连接配置无效');
   const request=parsed.data;
+  if(request.action==='cancel'){workspaceProvision.cancelUpload();return;}
   if(request.action==='discard'){workspaceProvision.discard(request.id);return;}
   if(request.action==='probe'){
     if(changingWorkspace||restarting)throw new Error('请等待当前工作区切换完成');
@@ -853,9 +904,9 @@ ipcMain.handle('berth:workspaceSsh',async(event,raw:unknown)=>{
     if(event.sender.isDestroyed()||quitting){workspaceProvision.discard(result.id);return;}
     return result;
   }
-  return switchWorkspace(undefined,request.remember,false,{id:request.id,progress:phase=>{
+  return switchWorkspace(undefined,request.remember,false,{id:request.id,upgrade:request.upgrade,progress:phase=>{
     if(!event.sender.isDestroyed())event.sender.send('berth:workspaceProvisionProgress',phase);
-  }});
+  }},request.name);
 });
 
 ipcMain.handle('berth:appInfo', event => {

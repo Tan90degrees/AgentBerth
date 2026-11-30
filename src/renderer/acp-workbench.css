@@ -447,3 +447,5 @@
   .acp-toolbar-options select option:is(:hover, :focus-visible, :checked) { background: var(--hover); }
   .acp-toolbar-options select::picker-icon { color: var(--text-secondary); }
 }
+.acp-file-delivery{flex:none;color:var(--text-secondary);font-size:0.82em}
+.acp-file-attachment[data-unreadable] .acp-file-delivery{color:var(--danger)}

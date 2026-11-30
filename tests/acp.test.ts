@@ -92,6 +92,15 @@ test('ACP forwards workspace paths and SKILL.md contents to agents without embed
   assert.equal(search.matches[0]?.kind,'directory');
   const entries=await f.connection.rpc<{entries:{path:string}[]}>('projectFiles',{...scope,path:'.agents/skills/review tools'});
   assert.ok(entries.entries.some(file=>file.path===relative));
+  assert.equal(snapshot.workspaceFilePreview,true);
+  const files=await f.connection.rpc<{path:string;status:string}[]>('acpFileContext',{...params,files:[
+    {type:'file',path:relative},{type:'file',path:'notes.txt',embed:true},{type:'file',path:'plain.txt'},
+    {type:'file',path:'plain.txt',text:'Path only'},{type:'file',path:'missing.txt'},{type:'file',path:'../outside.txt'},
+  ]});
+  assert.deepEqual(files.map(({path,status})=>[path,status]),[
+    [relative,'body'],['notes.txt','body'],['plain.txt','path'],['plain.txt','excerpt'],['missing.txt','unreadable'],['../outside.txt','unreadable'],
+  ]);
+  assert.ok(!JSON.stringify(files).includes('Explicitly included notes'));
   await f.connection.rpc('acpSubmit',{...params,message:{requestId:randomUUID(),text:'Use these files',attachments:[
     {type:'file',path:relative},{type:'file',path:'notes.txt',embed:true},{type:'file',path:'plain.txt'},
   ]}});

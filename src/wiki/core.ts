@@ -379,7 +379,7 @@ export function skillFromDocument(name: string, text: string, builtin: boolean, 
 
 export function skillToDocument(skill: WikiSkill): string {
   // The name/description header is deliberately compatible with the workbench's
-  // SKILL.md reader (src/main/skills.ts), so skills can be exported to an Agent.
+  // SKILL.md reader (src/core/skill-files.ts), so skills can be exported to an Agent.
   return stringifyDocument({
     name: skill.name, description: skill.description, kind: skill.kind,
     triggers: skill.triggers, updatedAt: skill.updatedAt,

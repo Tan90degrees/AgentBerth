@@ -32,12 +32,13 @@ async function boundedRead(file: string) {
 }
 export class SkillManager {
   private pending = new Map<string, Promise<unknown>>();
-  async run(root: string, input: SkillRequest): Promise<SkillPage | { content: string }> {
+  async run(root: string, input: SkillRequest, readOnly=false): Promise<SkillPage | { content: string }> {
     const request = skillRequestSchema.parse(input);
+    if(readOnly&&request.action!=='list'&&request.action!=='read')throw new Error('服务器 Skills 仅支持查看');
     if (!path.isAbsolute(root)) throw new Error('Skill 目录必须是绝对路径');
     // Serialize reads and mutations of the same root, including two renderer windows.
     const prior = this.pending.get(root) ?? Promise.resolve();
-    const task = prior.catch(() => {}).then(() => this.perform(path.resolve(root), request));
+    const task = prior.catch(() => {}).then(() => this.perform(path.resolve(root), request,readOnly));
     this.pending.set(root, task);
     try { return await task; } finally { if (this.pending.get(root) === task) this.pending.delete(root); }
   }
@@ -49,8 +50,12 @@ export class SkillManager {
     if (await realpath(base) !== path.dirname(await realpath(target))) throw new Error('Skill 不在所选目录中');
     return target;
   }
-  private async perform(root: string, request: SkillRequest): Promise<SkillPage | { content: string }> {
-    if (request.action === 'list') return this.list(root);
+  private async perform(root: string, request: SkillRequest,readOnly:boolean): Promise<SkillPage | { content: string }> {
+    if (request.action === 'list') return this.list(root,readOnly);
+    if(readOnly&&request.action==='read'){
+      const base=request.enabled?root:root+'.agentberth-disabled';
+      if((await lstat(base)).isSymbolicLink())throw new Error('链接目录仅供查看路径');
+    }
     if (request.action === 'import') {
       const source = await realpath(request.source);
       if (!(await lstat(source)).isDirectory()) throw new Error('请选择含 SKILL.md 的文件夹');
@@ -99,15 +104,22 @@ export class SkillManager {
     }
     return this.list(root);
   }
-  private async list(root: string): Promise<SkillPage> {
+  private async list(root: string,readOnly=false): Promise<SkillPage> {
     const items: SkillItem[] = [], warnings: string[] = [];
     for (const [base, enabled] of [[root, true], [root + '.agentberth-disabled', false]] as const) {
       let entries;
-      try { entries = await readdir(base, { withFileTypes: true }); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') warnings.push('目录无法读取：' + base); continue; }
+      try {
+        if(readOnly&&(await lstat(base)).isSymbolicLink()){warnings.push('链接目录 · '+base);continue;}
+        entries=await readdir(base,{withFileTypes:true});
+      } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') warnings.push('目录无法读取：' + base); continue; }
       if (entries.length > 500) warnings.push('目录过大，仅显示前 500 项');
       for (const entry of entries.sort((a,b) => a.name.localeCompare(b.name)).slice(0, 500)) {
         if (entry.name.startsWith('.') || !entry.isDirectory() && !entry.isSymbolicLink()) continue;
         const folder = path.join(base, entry.name);
+        if(readOnly&&entry.isSymbolicLink()){
+          items.push({folder:entry.name,name:entry.name,description:'',enabled,path:folder,linked:true});
+          continue;
+        }
         try {
           const meta = skillMetadata(await boundedRead(path.join(folder, 'SKILL.md')));
           items.push({ ...meta, folder: entry.name, enabled, path: folder, linked: entry.isSymbolicLink() });

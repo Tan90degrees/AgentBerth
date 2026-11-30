@@ -62,7 +62,9 @@ try{
   await conversation.locator('.acp-picker-row').filter({hasText:'.agents/skills'}).click();
   await conversation.locator('.acp-picker-row').filter({hasText:'fixture-review'}).click();
   await conversation.locator('.acp-picker-row').filter({hasText:'SKILL.md'}).click();
-  await conversation.getByRole('button',{name:'移除文件 .agents/skills/fixture-review/SKILL.md',exact:true}).waitFor();
+  const skill=conversation.getByRole('button',{name:'移除文件 .agents/skills/fixture-review/SKILL.md',exact:true});
+  await skill.waitFor();
+  await skill.getByText('附带正文',{exact:true}).waitFor();
   await conversation.getByRole('button',{name:'发送',exact:true}).click();
   await conversation.locator('.conversation-message.user').getByRole('button',{name:'.agents/skills/fixture-review/SKILL.md',exact:true}).waitFor();
   await waitForRpc(sessionId=>window.berth.rpc('acpSnapshot',{sessionId}).then(state=>state.phase==='ready'&&state.events.some(event=>event.kind==='user'&&event.data?.attachments?.some(item=>item.path==='.agents/skills/fixture-review/SKILL.md'))),session.id);

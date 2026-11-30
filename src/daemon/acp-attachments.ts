@@ -2,7 +2,7 @@ import { constants } from 'node:fs';
 import { open, stat } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import type { z } from 'zod';
-import { ACP_MEDIA_LIMIT, type AcpAttachment, type acpImageChunkSchema } from '../shared/acp-workbench';
+import { ACP_MEDIA_LIMIT, type AcpAttachment, type AcpFileAttachment, type AcpFileDelivery, type acpImageChunkSchema } from '../shared/acp-workbench';
 import { MAX_TEXT_BYTES, projectFilePath } from './files';
 
 type MediaChunk = z.infer<typeof acpImageChunkSchema>;
@@ -30,6 +30,19 @@ async function readWorkspaceText(file:string,limit:number):Promise<string>{
     if(!bytes.includes(0))try{return new TextDecoder('utf-8',{fatal:true}).decode(bytes);}catch{/* Report a consistent error for binary files. */}
     throw new Error('请选择 UTF-8 文本文件');
   }finally{await handle.close();}
+}
+
+async function resolveFile(cwd:string,attachment:AcpFileAttachment){
+  const file = await projectFilePath(cwd, attachment.path);
+  if (!(await stat(file.absolute)).isFile()) throw new Error('请选择当前工作区中的文件');
+  const uri=pathToFileURL(file.absolute).href;
+  const location='工作区文件 '+JSON.stringify(file.relative)+'\n绝对路径 '+JSON.stringify(file.absolute);
+  let contents:string|undefined;
+  if(attachment.embed)contents=await readWorkspaceText(file.absolute,MAX_TEXT_BYTES);
+  else if(!attachment.text&&/(?:^|\/)SKILL\.md$/i.test(file.relative)){
+    contents=await readWorkspaceText(file.absolute,MAX_TEXT_BYTES).catch(()=>undefined);
+  }
+  return {file,uri,location,contents};
 }
 
 export class AcpAttachments {
@@ -68,6 +81,15 @@ export class AcpAttachments {
     return { offset: image.bytes };
   }
 
+  async describe(cwd:string,attachment:AcpFileAttachment):Promise<AcpFileDelivery>{
+    try {
+      const {file,contents}=await resolveFile(cwd,attachment);
+      return {path:file.relative,status:contents!==undefined?'body':attachment.text?'excerpt':'path'};
+    } catch(error){
+      return {path:attachment.path,status:'unreadable',error:(error instanceof Error?error.message:String(error)).slice(0,300)};
+    }
+  }
+
   async prompt(cwd: string, text: string, attachments: AcpAttachment[], supported: (type:string)=>boolean) {
     const prompt: PromptBlock[] = text ? [{ type: 'text', text }] : [];
     let mediaBytes = 0;
@@ -80,15 +102,7 @@ export class AcpAttachments {
         if (mediaBytes > 4 * 1024 * 1024) throw new Error('单条消息的媒体附件合计最多 4 MiB');
         prompt.push({ type: attachment.type, mimeType: image.mimeType, data: Buffer.concat(image.chunks).toString('base64') });
       } else {
-        const file = await projectFilePath(cwd, attachment.path);
-        if (!(await stat(file.absolute)).isFile()) throw new Error('请选择当前工作区中的文件');
-        const uri=pathToFileURL(file.absolute).href;
-        const location='工作区文件 '+JSON.stringify(file.relative)+'\n绝对路径 '+JSON.stringify(file.absolute);
-        let contents:string|undefined;
-        if(attachment.embed)contents=await readWorkspaceText(file.absolute,MAX_TEXT_BYTES);
-        else if(!attachment.text&&/(?:^|\/)SKILL\.md$/i.test(file.relative)){
-          contents=await readWorkspaceText(file.absolute,MAX_TEXT_BYTES).catch(()=>undefined);
-        }
+        const {file,uri,location,contents}=await resolveFile(cwd,attachment);
         if(contents!==undefined){
           if(supported('embeddedContext')){
             const mimeType=/\.(md|markdown)$/i.test(file.relative)?'text/markdown':'text/plain';

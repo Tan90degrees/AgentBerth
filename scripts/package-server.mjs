@@ -4,6 +4,7 @@ import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, 
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { workspaceBuild } from './workspace-build.mjs';
 
 if (process.platform !== 'linux' || !['x64', 'arm64'].includes(process.arch)) {
   throw new Error('服务器包需在 Linux x64 或 arm64 上构建');
@@ -33,8 +34,10 @@ try {
   }
   copyFileSync('server/agentberth-server.service',path.join(packageRoot,'agentberth-server.service'));
   copyFileSync('docs/server.md',path.join(packageRoot,'README.md'));
+  const buildInfo=workspaceBuild();
+  writeFileSync(path.join(packageRoot,'build-info.json'),JSON.stringify(buildInfo)+'\n');
   copyFileSync('LICENSE',path.join(packageRoot,'LICENSE'));
-  await build({entryPoints:['src/daemon/index.ts'],outfile:path.join(packageRoot,'dist/daemon.cjs'),bundle:true,platform:'node',format:'cjs',target:'node24',packages:'external'});
+  await build({entryPoints:['src/daemon/index.ts'],outfile:path.join(packageRoot,'dist/daemon.cjs'),bundle:true,platform:'node',format:'cjs',target:'node24',packages:'external',define:{WORKSPACE_BUILD:JSON.stringify(buildInfo)}});
   await build({entryPoints:['src/mcp/index.ts'],outfile:path.join(packageRoot,'dist/mcp.cjs'),bundle:true,platform:'node',format:'cjs',target:'node24',external:['bufferutil','utf-8-validate']});
   execFileSync('npm',['ci','--omit=dev','--ignore-scripts','--prefer-offline','--no-audit','--no-fund'],{cwd:packageRoot,stdio:'inherit'});
   execFileSync('npm',['rebuild','node-pty'],{cwd:packageRoot,stdio:'inherit'});

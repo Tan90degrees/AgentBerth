@@ -6,8 +6,12 @@ export const ACP_MEDIA_LIMIT = 2 * 1024 * 1024;
 const uuid = z.string().uuid();
 const relativePath = z.string().min(1).max(1024).refine(value => !/[\x00-\x1f]/.test(value));
 
+export const acpFileAttachmentSchema = z.object({ type: z.literal('file'), path: relativePath, text: z.string().min(1).max(4000).optional(), embed: z.literal(true).optional() }).strict();
+export type AcpFileAttachment = z.infer<typeof acpFileAttachmentSchema>;
+export interface AcpFileDelivery { path: string; status: 'body' | 'excerpt' | 'path' | 'unreadable'; error?: string }
+
 export const acpAttachmentSchema = z.discriminatedUnion('type', [
-  z.object({ type: z.literal('file'), path: relativePath, text: z.string().min(1).max(4000).optional(), embed: z.literal(true).optional() }).strict(),
+  acpFileAttachmentSchema,
   z.object({ type: z.literal('image'), id: uuid, name: z.string().min(1).max(200) }).strict(),
   z.object({ type: z.literal('audio'), id: uuid, name: z.string().min(1).max(200) }).strict(),
 ]);

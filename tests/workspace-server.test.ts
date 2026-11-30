@@ -13,7 +13,7 @@ import { uploadWorkspaceExtension } from '../src/main/workspace-extension';
 import {DaemonConnection} from '../src/main/connection';
 import {WorkspaceTargets} from '../src/main/workspace-target';
 import {readWorkspaceServerToken,workspaceServerOptions} from '../src/daemon/workspace-server';
-import {workspaceServerAddress, type WorkspaceDirectoryPage} from '../src/shared/workspace-server';
+import {workspaceFailureKind,workspaceServerAddress, type WorkspaceDirectoryPage} from '../src/shared/workspace-server';
 import type {AgentDefinition,Attachment,FilePreview,GitStatus,Project,Run,ServerEvent,Session,State} from '../src/shared/protocol';
 
 const linux={skip:process.platform!=='linux'};
@@ -46,6 +46,40 @@ test('workspace target storage separates remembered credentials from session-onl
   const sessionOnly=new WorkspaceTargets(file,vault);sessionOnly.load();
   assert.equal(sessionOnly.active,undefined);
   assert.equal(sessionOnly.state().savedToken,false);
+});
+
+test('workspace profiles migrate legacy credentials and isolate each saved server',async t=>{
+  const root=await mkdtemp(path.join(tmpdir(),'berth-profiles-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const file=path.join(root,'target.json'),address='wss://legacy.example.com',token='a'.repeat(64);
+  const vault={isEncryptionAvailable:()=>true,encryptString:(value:string)=>Buffer.from(value),decryptString:(value:Buffer)=>value.toString()};
+  await writeFile(file,JSON.stringify({address,secret:Buffer.from(token).toString('base64'),active:true}));
+  const target=new WorkspaceTargets(file,vault);
+  target.load();
+  assert.equal(target.active?.address,address);
+  const ssh={host:'192.0.2.10',port:22,username:'dev',authentication:'password' as const};
+  const endpoint=target.sshEndpoint(ssh,'password-a');
+  target.select(endpoint,true,false,'构建机');
+  target.select(target.sshEndpoint({...ssh,host:'192.0.2.11'},'password-b'),true,false,'测试机');
+  const restored=new WorkspaceTargets(file,vault);restored.load();
+  assert.equal(restored.name,'测试机');
+  assert.equal(restored.state().profiles.length,3);
+  assert.equal(restored.endpoint(address).token,token);
+  assert.equal(restored.sshEndpoint(ssh).password,'password-a');
+  assert.equal(restored.sshEndpoint({...ssh,host:'192.0.2.11'}).password,'password-b');
+  assert.throws(()=>restored.sshEndpoint({...ssh,username:'other'}),/密码/);
+  restored.forget(endpoint.address);
+  assert.equal(restored.state().profiles.length,2);
+  assert.throws(()=>restored.sshEndpoint(ssh),/密码/);
+  assert.equal(restored.name,'测试机');
+});
+
+test('workspace recovery chooses context-specific errors',()=>{
+  assert.equal(workspaceFailureKind(new Error('Unexpected server response: 401')),'authentication');
+  assert.equal(workspaceFailureKind(new Error('self signed certificate')),'trust');
+  assert.equal(workspaceFailureKind(new Error('服务器服务已停止，请重新探测并启动')),'service');
+  assert.equal(workspaceFailureKind(new Error('服务器协议版本与桌面版不兼容')),'version');
+  assert.equal(workspaceFailureKind(new Error('connect ECONNREFUSED')),'network');
 });
 
 async function freePort(){
@@ -133,6 +167,7 @@ test('Linux server authenticates TLS connections and plugin uploads, preserves P
   const directories=await connection.rpc<WorkspaceDirectoryPage>('workspaceDirectories',{path:workspace});
   assert.ok(directories.directories.some(entry=>entry.name==='child'));
   await assert.rejects(connection.rpc('shutdown'),/Linux 服务/);
+  await assert.rejects(connection.rpc('workspaceMaintenance',{action:'stop'}),/SSH 管理连接/);
   const project=await connection.rpc<Project>('createProject',{name:'Hosted',path:workspace});
   assert.equal((await connection.rpc<FilePreview>('previewFile',{projectId:project.id,path:'README.md'})).content,'# server file');
   assert.equal((await connection.rpc<GitStatus>('gitStatus',{projectId:project.id})).kind,'repository');

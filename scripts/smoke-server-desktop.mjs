@@ -53,6 +53,8 @@ try {
     await dialog.getByRole('button',{name:'地址与令牌'}).click();
     await dialog.getByLabel('服务器地址').fill(address);
     await dialog.getByLabel('服务器令牌').fill(token);
+    await dialog.getByRole('button',{name:'检查服务端版本'}).click();
+    await dialog.getByText('服务端',{exact:true}).waitFor();
     const next=app.waitForEvent('window');
     await dialog.getByRole('button',{name:'连接服务器'}).click().catch(error=>{if(!page.isClosed())throw error;});
     page=await next;

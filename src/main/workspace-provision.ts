@@ -4,17 +4,18 @@ import { open, readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { Client, type ClientChannel, type ConnectConfig, type SFTPWrapper } from 'ssh2';
 import { z } from 'zod';
-import { PROTOCOL_VERSION, type ServerEvent } from '../shared/protocol';
-import { serverTokenPattern, type WorkspaceProvisionProgress, type WorkspaceSshEndpoint, type WorkspaceSshProbe } from '../shared/workspace-server';
+import { API_VERSION, PROTOCOL_VERSION, type ServerEvent, type State } from '../shared/protocol';
+import { serverTokenPattern, WORKSPACE_SERVER_VERSION, type WorkspaceActivity, type WorkspaceBuild, type WorkspaceProvisionProgress, type WorkspaceSshEndpoint, type WorkspaceSshProbe } from '../shared/workspace-server';
 import { DaemonConnection } from './connection';
 import { workspaceExtensionSize } from './workspace-extension';
 import type { ExtensionSnapshot } from '../shared/extensions';
 
 export type VerifyWorkspaceHost = (endpoint:WorkspaceSshEndpoint,fingerprint:string,interactive:boolean)=>Promise<boolean>;
 type Architecture=WorkspaceSshProbe['arch'];
-type Inspection={arch:Architecture;home:string;hostname:string;installed:boolean;live:boolean;runtime?:{token:string;port:number}};
+type Inspection={arch:Architecture;home:string;hostname:string;installed:boolean;live:boolean;build?:WorkspaceBuild;runtime?:{token:string;port:number}};
 const runtimeSchema=z.object({version:z.literal(PROTOCOL_VERSION),pid:z.number().int().min(2),port:z.number().int().min(1).max(65535),token:z.string().regex(serverTokenPattern)});
 const prefix='AgentBerth:';
+const buildSchema=z.object({release:z.string().regex(/^\d+\.\d+\.\d+$/),build:z.string().regex(/^[a-f0-9]{40}$/)});
 
 const inspectScript=String.raw`
 set -eu
@@ -27,7 +28,14 @@ case "$HOME" in /*) ;; *) exit 21 ;; esac
 data="$HOME/.local/share/agentberth-server"
 entry="$HOME/.local/opt/agentberth-server/bin/agentberth-server"
 printf 'AgentBerth:arch=%s\nAgentBerth:home=%s\nAgentBerth:hostname=%s\n' "$arch" "$HOME" "$(uname -n)"
-if test -x "$entry"; then printf 'AgentBerth:installed=yes\n'; fi
+if test -x "$entry"; then
+  printf 'AgentBerth:installed=yes\n'
+  if test -f "$HOME/.local/opt/agentberth-server/build-info.json"; then
+    printf 'AgentBerth:build='
+    head -c 1024 "$HOME/.local/opt/agentberth-server/build-info.json"
+    printf '\n'
+  fi
+fi
 if test -f "$data/daemon.lock"; then
   pid=$(cat "$data/daemon.lock")
   case "$pid" in ''|*[!0-9]*) exit 22 ;; esac
@@ -183,7 +191,9 @@ export async function inspectWorkspace(client:Client):Promise<Inspection>{
       if(String(descriptor.pid)===pid)runtime=descriptor;
     }catch{throw new Error('服务器后台配置不兼容，请检查当前服务版本');}
   }
-  return {arch,home,hostname:hostname.slice(0,253),installed:fields.get('installed')==='yes',live:!!pid,runtime};
+  let build:WorkspaceBuild|undefined;
+  try{build=buildSchema.parse(JSON.parse(fields.get('build')??''));}catch{/* A legacy package has no build identity. */}
+  return {arch,home,build,hostname:hostname.slice(0,253),installed:fields.get('installed')==='yes',live:!!pid,runtime};
 }
 
 function forward(client:Client,port:number):Promise<ClientChannel>{
@@ -198,11 +208,11 @@ function forward(client:Client,port:number):Promise<ClientChannel>{
     });
   });
 }
-async function connectRuntime(client:Client,inspection:Inspection,emit:(event:ServerEvent)=>void){
+async function connectRuntime(client:Client,inspection:Inspection,emit:(event:ServerEvent)=>void,validate=true){
   if(!inspection.runtime)throw new Error('服务器后台尚未就绪');
   const {port,token}=inspection.runtime,channel=await forward(client,port);
   channel.on('error',()=>{channel.destroy();});
-  try{return await DaemonConnection.openWorkspace({address:'ws://127.0.0.1:'+port,token},emit,channel);}
+  try{return await DaemonConnection.openWorkspace({address:'ws://127.0.0.1:'+port,token},emit,channel,validate);}
   catch(error){channel.destroy();throw error;}
 }
 function sftp(client:Client):Promise<SFTPWrapper>{
@@ -235,40 +245,69 @@ async function getPayload(directory:string,version:string,arch:Architecture){
   return {file,hash:hash[0]};
 }
 
-async function deploy(client:Client,inspection:Inspection,id:string,storage:string,version:string,progress:(value:WorkspaceProvisionProgress)=>void){
+async function stageDeployment(client:Client,inspection:Inspection,id:string,storage:string,version:string,
+    progress:(value:WorkspaceProvisionProgress)=>void,signal:AbortSignal){
   const {file,hash}=await getPayload(storage,version,inspection.arch);
-  const name='.agentberth-stage-'+id,pathOnServer=inspection.home+'/.local/opt/'+name+'/bundle.tar.gz';
+  signal.throwIfAborted();
+  const name='.agentberth-stage-'+id;
+  const remote=inspection.home+'/.local/opt/'+name+'/bundle.tar.gz';
+  const lease=await remoteStage(client,'.local/opt',name);
   const stage='stage="$HOME/.local/opt/'+name+'"\n';
-  await run(client,'set -eu\numask 077\n'+stage+'mkdir -p "$HOME/.local/opt"\nmkdir "$stage"');
   try{
-    progress('upload');
-    await uploadFile(client,file,pathOnServer,240_000);
-    progress('install');
+    await uploadFile(client,file,remote,240_000,undefined,signal,(transferred,total)=>{
+      progress({phase:'upload',transferred,total,cancellable:true});
+    });
+    signal.throwIfAborted();
+    progress({phase:'install'});
     await run(client,'set -eu\numask 077\n'+stage+
       'cd "$stage"\nprintf "%s  %s\\n" '+hash+' bundle.tar.gz | sha256sum -c -\n'+
-      'tar -xzf bundle.tar.gz\ntest -x agentberth-server/bin/agentberth-server\n'+
-      'mv -T -n -- agentberth-server "$HOME/.local/opt/agentberth-server"\n'+
-      'test -x "$HOME/.local/opt/agentberth-server/bin/agentberth-server"',60_000);
-  }finally{await run(client,stage+'rm -rf -- "$stage"').catch(()=>{});}
+      'tar -xzf bundle.tar.gz\ntest -x agentberth-server/bin/agentberth-server',60_000);
+    return {lease,stage};
+  }catch(error){
+    await releasePluginStage(lease);
+    throw error;
+  }
 }
 
-async function uploadFile(client:Client,file:string,target:string,timeout:number,fileSize?:number,signal?:AbortSignal){
+const installDeployment=String.raw`
+base="$HOME/.local/opt/agentberth-server"
+if test "$upgrade" = yes; then
+  test ! -e "$HOME/.local/share/agentberth-server/daemon.lock"
+  test ! -e "$backup"
+  mv -T -- "$base" "$backup"
+  if ! mv -T -- "$stage/agentberth-server" "$base"; then
+    mv -T -- "$backup" "$base"
+    exit 1
+  fi
+else
+  mv -T -n -- "$stage/agentberth-server" "$base"
+fi
+test -x "$base/bin/agentberth-server"
+`;
+
+async function uploadFile(client:Client,file:string,target:string,timeout:number,fileSize?:number,signal?:AbortSignal,onProgress?:(transferred:number,total:number)=>void){
   const channel=await sftp(client);
   try{
     signal?.throwIfAborted();
     await new Promise<void>((resolve,reject)=>{
+      let settled=false;
       const finish=(error?:Error)=>{
+        if(settled)return;
+        settled=true;
         clearTimeout(timer);
         signal?.removeEventListener('abort',aborted);
         channel.removeListener('close',closed);
         if(error)reject(error);else resolve();
       };
       const closed=()=>finish(new Error('SFTP 上传通道已断开'));
-      const aborted=()=>finish(new Error('工作区连接已断开，插件上传已取消'));
+      const aborted=()=>finish(new Error('上传已取消'));
       const timer=setTimeout(()=>finish(new Error('上传超时，请检查 SSH 网络后重试')),timeout);
       signal?.addEventListener('abort',aborted,{once:true});
       channel.once('close',closed);
-      channel.fastPut(file,target,{concurrency:32,mode:0o600,fileSize},error=>
+      let last=0;
+      channel.fastPut(file,target,{concurrency:32,mode:0o600,fileSize,step:(transferred,_size,total)=>{
+        if(!settled&&!signal?.aborted&&onProgress&&(transferred===total||Date.now()-last>=150)){last=Date.now();onProgress(transferred,total);}
+      }},error=>
         finish(error?new Error('上传失败，请检查 SFTP 权限和服务器磁盘空间',{cause:error}):undefined));
     });
   }finally{channel.end();}
@@ -276,14 +315,14 @@ async function uploadFile(client:Client,file:string,target:string,timeout:number
 
 // Keep the private upload directory tied to the SSH session. EOF or hangup
 // removes it even when the user switches workspaces before the upload completes.
-function pluginStage(client:Client,name:string):Promise<ClientChannel>{
+function remoteStage(client:Client,directory:'.local/opt'|'.local/share/agentberth-server',name:string,failure='无法创建服务器临时上传目录'):Promise<ClientChannel>{
   return new Promise((resolve,reject)=>{
     let channel:ClientChannel|undefined,settled=false,output='';
     const fail=()=>{
       if(settled)return;
       settled=true;clearTimeout(timer);
       channel?.end();
-      reject(new Error('无法创建服务器插件上传目录'));
+      reject(new Error(failure));
     };
     const timer=setTimeout(fail,10000);
     client.exec('sh -s',(error,stream)=>{
@@ -302,8 +341,10 @@ function pluginStage(client:Client,name:string):Promise<ClientChannel>{
       });
       stream.write(`set -eu
 umask 077
-stage="$HOME/.local/share/agentberth-server/${name}"
+parent="$HOME/${directory}"
+stage="$parent/${name}"
 {
+  mkdir -p "$parent"
   mkdir "$stage"
   trap 'rm -rf -- "$stage"' EXIT
   trap 'exit 1' HUP INT TERM
@@ -326,10 +367,12 @@ async function releasePluginStage(channel:ClientChannel){
 }
 
 export class WorkspaceProvision {
-  private probe?:{id:string;client:Client;inspection:Inspection;endpoint:WorkspaceSshEndpoint;timer:NodeJS.Timeout};
+  private probe?:{id:string;client:Client;endpoint:WorkspaceSshEndpoint;timer:NodeJS.Timeout};
   private busy=false;
+  private upload?:AbortController;
+  cancelUpload(){this.upload?.abort(new Error('已取消上传'));}
   private sshConnections=new WeakMap<DaemonConnection,{client:Client;home:string;uploading?:boolean}>();
-  constructor(private verify:VerifyWorkspaceHost,private assets:string,private version:string){}
+  constructor(private verify:VerifyWorkspaceHost,private assets:string,private version:string,private build?:WorkspaceBuild){}
 
   async inspect(endpoint:WorkspaceSshEndpoint):Promise<WorkspaceSshProbe>{
     if(this.busy)throw new Error('正在探测或部署服务器');
@@ -339,15 +382,32 @@ export class WorkspaceProvision {
     try{
       client=await openSsh(endpoint,this.verify,true);
       const inspection=await this.readStartup(client);
+      let build=inspection.build,activity:WorkspaceActivity|undefined,maintenance=false,compatible=true;
       if(inspection.live){
-        const check=await connectRuntime(client,inspection,()=>{});
-        check.close(true);
+        const check=await connectRuntime(client,inspection,()=>{},false);
+        try{
+          const state=await check.rpc<State>('state');
+          if(!state.server)throw new Error('目标进程不是 AgentBerth 服务端');
+          build=state.server.build;
+          compatible=state.server.version===WORKSPACE_SERVER_VERSION&&state.apiVersion===API_VERSION;
+          if(state.server.maintenance){
+            activity=await check.rpc<WorkspaceActivity>('workspaceMaintenance',{action:'status'});
+            maintenance=true;
+          }else activity={
+            terminals:state.sessions.filter(session=>['running','starting','stopping'].includes(session.latestRun?.status??'')).length,
+            acp:state.agentActivities?.filter(item=>item.kind==='acp'&&['working','waiting'].includes(item.status)).length??0,
+            jobs:state.agentActivities?.filter(item=>item.kind==='superagent'&&['working','waiting'].includes(item.status)).length??0,
+          };
+        }finally{check.close(true);}
       }
+      const operatingBuild=this.build?.build;
+      const offer=inspection.installed&&((operatingBuild&&operatingBuild!=='development'&&build?.build!==operatingBuild)||!compatible);
+      const update=offer?(inspection.live&&!maintenance?'stop-legacy':'available'):undefined;
       const id=randomUUID(),timer=setTimeout(()=>this.discard(id),5*60_000);
       timer.unref();
-      this.probe={id,client,inspection,endpoint,timer};
+      this.probe={id,client,endpoint,timer};
       client=undefined;
-      return {id,arch:inspection.arch,hostname:inspection.hostname,status:inspection.live?'running':inspection.installed?'installed':'missing'};
+      return {id,arch:inspection.arch,hostname:inspection.hostname,build,activity,update,compatible,status:inspection.live?'running':inspection.installed?'installed':'missing'};
     }finally{client?.end();this.busy=false;}
   }
   discard(id?:string){
@@ -356,16 +416,60 @@ export class WorkspaceProvision {
     this.probe=undefined;clearTimeout(probe.timer);probe.client.end();
   }
 
-  async activate(id:string,emit:(event:ServerEvent)=>void,progress:(value:WorkspaceProvisionProgress)=>void){
+  async activate(id:string,emit:(event:ServerEvent)=>void,progress:(value:WorkspaceProvisionProgress)=>void,upgrade=false){
     const probe=this.probe;
     if(this.busy||!probe||probe.id!==id)throw new Error('请重新探测服务器');
-    this.busy=true;this.probe=undefined;clearTimeout(probe.timer);
+    this.busy=true;clearTimeout(probe.timer);
     const {client,endpoint}=probe;
+    let staged:Awaited<ReturnType<typeof stageDeployment>>|undefined;
+    let previous:string|undefined;
+    let deployment:ClientChannel|undefined;
     try{
       let inspection=await this.readStartup(client);
+      if(upgrade||!inspection.live){
+        deployment=await remoteStage(client,'.local/opt','.agentberth-deployment-lock','另一个客户端正在部署或启动服务器，请稍后重试');
+        inspection=await this.readStartup(client);
+      }
+      if(upgrade&&!inspection.installed)throw new Error('原安装目录已移除，请重新探测');
+      if(upgrade&&inspection.live){
+        const current=await connectRuntime(client,inspection,()=>{},false);
+        try{
+          const state=await current.rpc<State>('state');
+          if(!state.server?.maintenance)throw new Error('当前服务不支持空闲停机，请先停止旧后台再更新');
+          const counts=await current.rpc<WorkspaceActivity>('workspaceMaintenance',{action:'status'});
+          if(Object.values(counts).some(count=>count>0))throw new Error('服务端有运行中的终端、ACP 会话或后台任务，请空闲后重试');
+        }finally{current.close(true);}
+      }
+      if(upgrade||!inspection.installed&&!inspection.live){
+        const cancel=new AbortController();this.upload=cancel;
+        progress({phase:'upload',cancellable:true});
+        try{staged=await stageDeployment(client,inspection,randomUUID(),this.assets,this.version,progress,cancel.signal);}
+        finally{this.upload=undefined;}
+        inspection=await this.readStartup(client);
+        if(upgrade&&inspection.live){
+          const current=await connectRuntime(client,inspection,()=>{},false);
+          try{
+            const state=await current.rpc<State>('state');
+            if(!state.server?.maintenance)throw new Error('当前服务不支持空闲停机，请先停止旧后台再更新');
+            await current.rpc('workspaceMaintenance',{action:'stop'});
+          }finally{current.close(true);}
+          await run(client,String.raw`
+lock="$HOME/.local/share/agentberth-server/daemon.lock"
+for step in $(seq 1 120); do
+  test -e "$lock" || exit 0
+  sleep 0.25
+done
+exit 24
+`,35_000);
+        }
+        const backupName='.agentberth-previous-'+randomUUID();
+        const backup='backup="$HOME/.local/opt/'+backupName+'"\n';
+        await run(client,'set -eu\n'+staged.stage+backup+'upgrade='+(upgrade?'yes':'no')+'\n'+installDeployment,15_000);
+        if(upgrade)previous=backup;
+        inspection=await this.readStartup(client);
+      }
       if(!inspection.live){
-        if(!inspection.installed)await deploy(client,inspection,id,this.assets,this.version,progress);
-        progress('start');
+        progress({phase:'start'});
         await run(client,startupScript,40000);
         const deadline=Date.now()+25000;
         do{
@@ -375,12 +479,33 @@ export class WorkspaceProvision {
         }while(Date.now()<deadline);
         if(!inspection.runtime)throw new Error('服务器启动未完成，请查看 systemd 用户服务日志或 ~/.local/share/agentberth-server/service.log');
       }
-      progress('connect');
+      progress({phase:'connect'});
       const connection=await connectRuntime(client,inspection,emit);
+      if(previous)await run(client,previous+'rm -rf -- "$backup"').catch(()=>{});
+      this.probe=undefined;
       this.trackConnection(connection,client,inspection.home);
       return {endpoint,connection};
-    }catch(error){client.end();throw error;}
-    finally{this.busy=false;}
+    }catch(error){
+      if(previous){
+        // A live process may already have accepted work. Leave its binaries
+        // and the previous installation in place in that case.
+        const restored=await run(client,'set -eu\n'+previous+String.raw`
+lock="$HOME/.local/share/agentberth-server/daemon.lock"
+test ! -e "$lock"
+base="$HOME/.local/opt/agentberth-server"
+mv -T -- "$base" "$backup.failed"
+mv -T -- "$backup" "$base"
+`).then(()=>true,()=>false);
+        if(restored)await run(client,startupScript,40_000).catch(()=>{});
+        throw new Error(String(error)+(restored?' · 已恢复原安装':' · 原安装已保留在服务器的 .agentberth-previous 目录'));
+      }
+      throw error;
+    }finally{
+      if(staged)await releasePluginStage(staged.lease);
+      if(deployment)await releasePluginStage(deployment);
+      if(this.probe===probe){probe.timer=setTimeout(()=>this.discard(id),5*60_000);probe.timer.unref();}
+      this.busy=false;
+    }
   }
 
   async reconnect(endpoint:WorkspaceSshEndpoint,emit:(event:ServerEvent)=>void){
@@ -407,7 +532,7 @@ export class WorkspaceProvision {
     let stage:ClientChannel|undefined;
     try{
       const size=await workspaceExtensionSize(file),name='.plugin-stage-'+randomUUID();
-      stage=await pluginStage(transport.client,name);
+      stage=await remoteStage(transport.client,'.local/share/agentberth-server',name);
       const target=transport.home+'/.local/share/agentberth-server/'+name+'/extension.zip';
       await uploadFile(transport.client,file,target,8*60_000,size,cancel.signal);
       return await connection.rpc<ExtensionSnapshot>('extensions',{request:{action:'install',path:target}});

@@ -2897,3 +2897,12 @@ textarea:focus-visible {
 .workspace-key-file button{min-height:30px}
 .workspace-ssh-probe{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 12px;padding:9px 10px;border:1px solid var(--border);border-radius:6px;background:var(--surface);overflow-wrap:anywhere}
 .workspace-ssh-probe span{color:var(--text-secondary);min-width:0}
+.workspace-saved-targets{display:flex;align-items:end;gap:8px;margin-bottom:10px}
+.workspace-saved-targets label{flex:1;min-width:0;margin:0}
+.workspace-builds{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;font-size:12px;margin:10px 0}
+.workspace-builds dt{color:var(--text-secondary)}
+.workspace-builds dd{margin:0;overflow-wrap:anywhere}
+.workspace-transfer{display:flex;align-items:center;gap:8px;margin:10px 0;font-size:12px}
+.workspace-transfer progress{flex:1;min-width:0;accent-color:var(--accent)}
+.workspace-transfer button{flex:none}
+.workspace-reconnect-banner{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:6px 14px;border-bottom:1px solid var(--border);font-size:12px}

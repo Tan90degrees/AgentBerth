@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { build } from 'esbuild';
-import { mkdir, mkdtemp, open, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, open, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { test } from 'node:test';
@@ -17,7 +17,7 @@ await build({stdin:{contents:`
 const {WorkspaceProvision,WorkspaceSshHosts,WorkspaceTargets}=(await import('../dist/tests/workspace-provision.cjs')).default;
 const version=JSON.parse(await readFile('package.json','utf8')).version;
 
-test('SSH workspaces deploy once, preserve a remote terminal and install a local plugin package', {timeout:95000},async t=>{
+test('SSH workspaces deploy once, preserve a remote terminal and install a local plugin package', {timeout:140000},async t=>{
   const root=await mkdtemp(path.join(tmpdir(),'berth-provision-'));
   const home=path.join(root,'remote home'),data=path.join(home,'.local/share/agentberth-server');
   const hostKey=generateSshKeys().privateKey,privateKey=generateSshKeys().privateKey,publicKey=ssh2.utils.parseKey(privateKey);
@@ -49,13 +49,35 @@ test('SSH workspaces deploy once, preserve a remote terminal and install a local
   assert.equal(probe.status,'missing');
   assert.equal(probe.arch,process.arch);
   const phases=[];
-  const {connection}=await provision.activate(probe.id,()=>{},phase=>phases.push(phase));
+  const cancelled=[];
+  await assert.rejects(provision.activate(probe.id,()=>{},value=>{
+    if(value.transferred){cancelled.push(value);provision.cancelUpload();}
+  }),/取消/);
+  assert.ok(cancelled[0].transferred>0&&cancelled[0].transferred<=cancelled[0].total);
+  assert.deepEqual(await readdir(path.join(home,'.local/opt')),[]);
+  const {connection}=await provision.activate(probe.id,()=>{},value=>phases.push(value));
   connections.add(connection);
-  assert.deepEqual(phases,['upload','install','start','connect']);
+  assert.deepEqual([...new Set(phases.map(value=>value.phase))],['upload','install','start','connect']);
+  assert.ok(phases.some(value=>value.total>0&&value.transferred===value.total));
   const pid=JSON.parse(await readFile(path.join(data,'runtime.json'),'utf8')).pid;
   assert.deepEqual(await readdir(path.join(home,'.local/opt')),['agentberth-server']);
   assert.ok((await connection.rpc('state')).server);
   const project=await connection.rpc('createProject',{name:'SSH workspace',path:home});
+  const skills=path.join(home,'.agents','skills'),example=path.join(skills,'review');
+  await mkdir(example,{recursive:true});
+  const content='---\nname: review\ndescription: Project review fixtures\n---\nChecklist for review.';
+  await writeFile(path.join(example,'SKILL.md'),content);
+  const external=path.join(root,'external');await mkdir(external);
+  await writeFile(path.join(external,'SKILL.md'),'---\nname: outside\ndescription: PRIVATE_FIXTURE\n---');
+  await symlink(external,path.join(skills,'linked'));
+  const location={agentId:'codex',projectId:project.id};
+  const list=await connection.rpc('workspaceSkills',{request:{action:'list',location}});
+  assert.equal(list.items.find(item=>item.folder==='review')?.name,'review');
+  assert.equal(list.items.find(item=>item.folder==='linked')?.linked,true);
+  assert.ok(!JSON.stringify(list).includes('PRIVATE_FIXTURE'));
+  assert.deepEqual(await connection.rpc('workspaceSkills',{request:{action:'read',location,name:'review',enabled:true}}),{content});
+  await assert.rejects(connection.rpc('workspaceSkills',{request:{action:'read',location,name:'linked',enabled:true}}),/链接目录/);
+  await assert.rejects(connection.rpc('workspaceSkills',{request:{action:'remove',location,name:'review',enabled:true}}),/请求参数无效/);
   const session=await connection.rpc('createSession',{projectId:project.id,title:'SSH workspace',agent:'shell'});
   const run=await connection.rpc('start',{sessionId:session.id,cols:80,rows:24});
   await connection.rpc('attach',{sessionId:session.id});
@@ -73,7 +95,9 @@ test('SSH workspaces deploy once, preserve a remote terminal and install a local
   const keyEndpoint=targets.sshEndpoint({...settings,authentication:'key',keyPath});
   const running=await provision.inspect(keyEndpoint);
   assert.equal(running.status,'running');
-  const {connection:usingKey}=await provision.activate(running.id,()=>{},value=>assert.equal(value,'connect'));
+  assert.ok(running.activity.terminals>0);
+  assert.ok(running.build.build);
+  const {connection:usingKey}=await provision.activate(running.id,()=>{},value=>assert.equal(value.phase,'connect'));
   connections.add(usingKey);
   assert.equal(JSON.parse(await readFile(path.join(data,'runtime.json'),'utf8')).pid,pid);
   let attachment;
@@ -108,17 +132,32 @@ test('SSH workspaces deploy once, preserve a remote terminal and install a local
   const installed=await provision.inspect(endpoint);
   assert.equal(installed.status,'installed');
   const restartPhases=[];
-  const {connection:restarted}=await provision.activate(installed.id,()=>{},phase=>restartPhases.push(phase));
+  const {connection:restarted}=await provision.activate(installed.id,()=>{},value=>restartPhases.push(value.phase));
   connections.add(restarted);
   assert.deepEqual(restartPhases,['start','connect']);
   assert.notEqual(JSON.parse(await readFile(path.join(data,'runtime.json'),'utf8')).pid,pid);
   const saved=await restarted.rpc('state');
   assert.ok(saved.projects.some(item=>item.id===project.id));
   assert.equal(saved.extensions.plugins.find(item=>item.manifest.id==='example.ssh-upload')?.status,'active');
+  const update=new WorkspaceProvision((...args)=>hosts.verify(...args),path.resolve('release'),version,{release:version,build:'d'.repeat(40)});
+  const busySession=await restarted.rpc('createSession',{projectId:project.id,title:'Update guard',agent:'shell'});
+  await restarted.rpc('start',{sessionId:busySession.id,cols:80,rows:24});
+  const restartedPid=JSON.parse(await readFile(path.join(data,'runtime.json'),'utf8')).pid;
+  const updateProbe=await update.inspect(endpoint);
+  assert.equal(updateProbe.update,'available');
+  assert.ok(updateProbe.activity.terminals>0);
+  await assert.rejects(update.activate(updateProbe.id,()=>{},()=>{},true),/运行中的终端/);
+  assert.ok(restarted.connected);
+  await restarted.rpc('stop',{sessionId:busySession.id});
+  const {connection:upgraded}=await update.activate(updateProbe.id,()=>{},()=>{},true);
+  connections.add(upgraded);
+  assert.notEqual(JSON.parse(await readFile(path.join(data,'runtime.json'),'utf8')).pid,restartedPid);
+  assert.deepEqual(await readdir(path.join(home,'.local/opt')),['agentberth-server']);
+  assert.ok((await upgraded.rpc('state')).projects.some(item=>item.id===project.id));
   const file=await open(pluginFile,'w');
   await file.truncate(64*1024*1024);
   await file.close();
-  const pending=provision.installExtension(restarted,pluginFile).then(()=>null,error=>error);
+  const pending=update.installExtension(upgraded,pluginFile).then(()=>null,error=>error);
   const stages=async()=>(await readdir(data)).filter(name=>name.startsWith('.plugin-stage-'));
   const waitForStage=async(present)=>{
     const deadline=Date.now()+8000;
@@ -129,7 +168,7 @@ test('SSH workspaces deploy once, preserve a remote terminal and install a local
     assert.fail(present?'Plugin upload staging was not created':'Interrupted upload staging was not removed');
   };
   await waitForStage(true);
-  restarted.close(true);
+  upgraded.close(true);
   await waitForStage(false);
   assert.ok(await pending instanceof Error);
 });

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import type { AcpSnapshot } from '../shared/acp';
 import type { Method, ProjectFile, ProjectFilePage, Session } from '../shared/protocol';
-import { ACP_MEDIA_LIMIT, acpCapability, acpAudioTypes, acpImageTypes, type AcpAttachment, type AcpMessage } from '../shared/acp-workbench';
+import { ACP_MEDIA_LIMIT, acpCapability, acpAudioTypes, acpImageTypes, type AcpAttachment, type AcpFileDelivery, type AcpMessage } from '../shared/acp-workbench';
 import { AcpEmpty, AcpIcon } from './AcpUi';
 import { AsyncButton } from './AsyncButton';
 
@@ -64,9 +64,23 @@ export function AcpComposer({session,snapshot,ready,enhanced,richMedia,onError,o
   const supportsAudio=richMedia&&imagesLoaded&&acpCapability(snapshot?.capabilities,'promptCapabilities','audio');
   const supportsFileText=snapshot?.workspaceFileText||richMedia&&acpCapability(snapshot?.capabilities,'promptCapabilities','embeddedContext');
   const mediaTypes:string[]=[...(supportsImages?acpImageTypes:[]),...(supportsAudio?acpAudioTypes:[])];
+  const [fileCheckRevision,recheckFiles]=useState(0);
+  const [fileCheck,setFileCheck]=useState<{key:string;files?:AcpFileDelivery[];failed?:boolean}>();
+  const fileKey=JSON.stringify([session.id,session.latestRun?.id,draft.files,fileCheckRevision]);
+  const canPreview=ready&&snapshot?.workspaceFilePreview;
+  useEffect(()=>{
+    if(!canPreview||!draft.files.length)return;
+    let current=true;
+    void window.berth.rpc<AcpFileDelivery[]>('acpFileContext',{sessionId:session.id,files:draft.files})
+      .then(files=>{if(current)setFileCheck({key:fileKey,files});})
+      .catch(()=>{if(current)setFileCheck({key:fileKey,failed:true});});
+    return ()=>{current=false;};
+  },[fileKey,canPreview]);
+  const currentCheck=canPreview&&fileCheck?.key===fileKey?fileCheck:undefined;
+  const hasUnreadableFiles=!!hasUnreadableFiles;
   const attachmentCount=draft.files.length+images.length;
   const canEdit=ready&&(!enhanced||imagesLoaded)&&!pending&&snapshot?.phase!=='disconnected'&&snapshot?.phase!=='error';
-  const canSend=canEdit&&!!(draft.text.trim()||attachmentCount)&&(snapshot?.phase==='ready'||enhanced&&running);
+  const canSend=canEdit&&!hasUnreadableFiles&&!!(draft.text.trim()||attachmentCount)&&(snapshot?.phase==='ready'||enhanced&&running);
   useEffect(()=>{
     let current=true;
     void readImages(session.id).then(result=>{if(current)setImages(result);}).catch(()=>{}).finally(()=>{if(current)setImagesLoaded(true);});
@@ -141,7 +155,7 @@ export function AcpComposer({session,snapshot,ready,enhanced,richMedia,onError,o
     if(added.length){setImages(previous=>[...previous,...added]);setDraft(previous=>({...previous,requestId:undefined}));}
   };
   async function send(){
-    if(pendingRef.current||!(draft.text.trim()||attachmentCount))return;
+    if(pendingRef.current||!canSend)return;
     if(picker)return;
     if(!canSend){
       onError(!ready||snapshot?.phase==='connecting'?'Agent 尚未就绪，草稿已保留':'当前会话无法发送，草稿已保留');
@@ -246,7 +260,19 @@ export function AcpComposer({session,snapshot,ready,enhanced,richMedia,onError,o
         <div className="acp-picker-results">{commands.map((command,index)=><button className="acp-picker-row" data-current={highlight===index} type="button" key={command.name} onMouseMove={()=>setHighlight(index)} onClick={()=>selectCommand(command.name)}><AcpIcon name="terminal"/><span><strong>/{command.name}</strong><small>{command.description}</small></span></button>)}</div>
       </div>}
       {!!attachmentCount&&<div className="acp-attachment-list acp-draft-attachments" aria-label="消息附件">
-        {draft.files.map((file,index)=><span className="acp-file-attachment" key={file.path+'#'+index}><button type="button" title={file.path} disabled={pending} aria-label={'移除文件 '+file.path} onClick={()=>setDraft(previous=>({...previous,requestId:undefined,files:previous.files.filter((_,i)=>i!==index)}))}><AcpIcon name="file"/><span>{file.path.split(/[\\/]/).at(-1)}{file.embed?' · 正文':file.text?' · 片段':''}</span><AcpIcon name="close"/></button>{supportsFileText&&!file.text&&<button type="button" className="subtle" aria-pressed={file.embed===true} disabled={pending} onClick={()=>setDraft(previous=>({...previous,requestId:undefined,files:previous.files.map((item,i)=>i===index?{...item,embed:item.embed?undefined:true}:item)}))}>{file.embed?'使用默认引用':'附带正文'}</button>}</span>)}
+        {draft.files.map((file,index)=>{
+          const delivery=currentCheck?.files?.[index];
+          const label=delivery?{body:'附带正文',excerpt:'附带片段',path:'仅路径',unreadable:'无法读取'}[delivery.status]
+            :canPreview?(currentCheck?.failed?'无法检查':'检查中'):file.embed?'附带正文':file.text?'附带片段':undefined;
+          const path=delivery?.path??file.path;
+          return <span className="acp-file-attachment" data-unreadable={delivery?.status==='unreadable'||undefined} key={file.path+'#'+index}>
+            <button type="button" title={path+(delivery?.error?' · '+delivery.error:'')} disabled={pending} aria-label={'移除文件 '+path} aria-description={label} onClick={()=>setDraft(previous=>({...previous,requestId:undefined,files:previous.files.filter((_,i)=>i!==index)}))}>
+              <AcpIcon name="file"/><span>{path}</span>{label&&<small className="acp-file-delivery">{label}</small>}<AcpIcon name="close"/>
+            </button>
+            {supportsFileText&&!file.text&&<button type="button" className="subtle" aria-pressed={file.embed===true} disabled={pending} onClick={()=>setDraft(previous=>({...previous,requestId:undefined,files:previous.files.map((item,i)=>i===index?{...item,embed:item.embed?undefined:true}:item)}))}>{file.embed?'使用默认引用':'附带正文'}</button>}
+          </span>;
+        })}
+        {(hasUnreadableFiles||currentCheck?.failed)&&<button type="button" disabled={pending} onClick={()=>recheckFiles(value=>value+1)}>重新检查附件</button>}
         {images.map(image=><button type="button" key={image.id} disabled={pending} aria-label={'移除附件 '+image.file.name} onClick={()=>{setImages(previous=>previous.filter(item=>item!==image));setDraft(previous=>({...previous,requestId:undefined}));}}><AcpIcon name={image.file.type.startsWith('audio/')?'file':'image'}/><span>{image.file.name||'媒体附件'}</span><AcpIcon name="close"/></button>)}
       </div>}
       <textarea ref={input} aria-label="发送给 Agent 的消息" placeholder="描述任务…" value={draft.text} maxLength={40000} disabled={!canEdit}
