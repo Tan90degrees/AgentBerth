@@ -17,8 +17,8 @@ export type WorkspaceFailureKind = 'network' | 'authentication' | 'service' | 'v
 export interface WorkspaceFailure { kind: WorkspaceFailureKind; retryAt?: number }
 export function workspaceFailureKind(error: unknown): WorkspaceFailureKind {
   const detail = String(error);
-  if (/证书|SSH 主机|certificate/i.test(detail)) return 'trust';
-  if (/401|SSH 登录失败|令牌无效|权限验证失败|私钥|无法读取已保存/i.test(detail)) return 'authentication';
+  if (/证书|SSH 主机(?:指纹|密钥)|certificate/i.test(detail)) return 'trust';
+  if (/401|SSH 登录失败|令牌无效|权限验证失败|私钥|private.?key|无法读取已保存/i.test(detail)) return 'authentication';
   if (/不兼容|服务版本|协议版本/.test(detail)) return 'version';
   if (/服务器服务已停止|服务器后台尚未就绪/.test(detail)) return 'service';
   return 'network';

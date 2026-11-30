@@ -105,7 +105,9 @@ async function readKey(file:string){
 
 async function openSsh(endpoint:WorkspaceSshEndpoint,verify:VerifyWorkspaceHost,interactive:boolean){
   const {ssh,password,passphrase}=endpoint;
-  const privateKey=ssh.authentication==='key'?await readKey(ssh.keyPath!):undefined;
+  const privateKey=ssh.authentication==='key'?await readKey(ssh.keyPath!).catch(error=>{
+    throw new Error('无法读取 SSH 私钥，请重新选择文件',{cause:error});
+  }):undefined;
   const client=new Client();
   return new Promise<Client>((resolve,reject)=>{
     let settled=false;

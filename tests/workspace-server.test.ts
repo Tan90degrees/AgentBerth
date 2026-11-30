@@ -77,6 +77,9 @@ test('workspace profiles migrate legacy credentials and isolate each saved serve
 test('workspace recovery chooses context-specific errors',()=>{
   assert.equal(workspaceFailureKind(new Error('Unexpected server response: 401')),'authentication');
   assert.equal(workspaceFailureKind(new Error('self signed certificate')),'trust');
+  assert.equal(workspaceFailureKind(new Error('SSH 主机指纹未通过确认')),'trust');
+  assert.equal(workspaceFailureKind(new Error('无法解析 SSH 主机名')),'network');
+  assert.equal(workspaceFailureKind(new Error('无法读取 SSH 私钥，请重新选择文件')),'authentication');
   assert.equal(workspaceFailureKind(new Error('服务器服务已停止，请重新探测并启动')),'service');
   assert.equal(workspaceFailureKind(new Error('服务器协议版本与桌面版不兼容')),'version');
   assert.equal(workspaceFailureKind(new Error('connect ECONNREFUSED')),'network');
