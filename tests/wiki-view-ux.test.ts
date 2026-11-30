@@ -307,9 +307,14 @@ test('page drafts survive tab switches and closing the view, retaining their ori
   click(dom, '[data-action="editPage"]'); await until(() => dom.window.document.querySelector('[data-field="body"]'), 'edit page');
   input(dom, '#pageView [data-field="body"]', '未提交的最后一行');
   await until(() => service.workspace.editorDrafts().length, 'draft persisted');
-  dom.window.document.querySelector<HTMLDetailsElement>('#draftShelf details')!.open = true;
+  const shelf = dom.window.document.querySelector<HTMLDetailsElement>('#draftShelf details')!;
+  shelf.open = true;
+  const recover = shelf.querySelector<HTMLButtonElement>('[data-action="restoreEditorDraft"]')!;
+  recover.focus();
   input(dom, '#pageView [data-field="body"]', '未提交的最后一行');
-  assert.equal(dom.window.document.querySelector<HTMLDetailsElement>('#draftShelf details')!.open, true, 'saving another keystroke keeps the recovery shelf expanded');
+  assert.equal(dom.window.document.querySelector('#draftShelf details'), shelf, 'saving keeps the recovery shelf mounted');
+  assert.equal(shelf.open, true, 'saving another keystroke keeps the recovery shelf expanded');
+  assert.equal(dom.window.document.activeElement, recover, 'saving keeps focus on the recovery action');
   click(dom, '[data-tab="skills"]'); click(dom, '[data-tab="wiki"]');
   await until(() => dom.window.document.querySelector<HTMLTextAreaElement>('#pageView [data-field="body"]')?.value === '未提交的最后一行', 'tab switch retains text');
   dom.window.close();

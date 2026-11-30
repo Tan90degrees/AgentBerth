@@ -340,13 +340,15 @@ try {
 
   await until(async () => (await call('editor_drafts')).some(draft => draft.key === 'page:向量检索'), 'draft persisted outside the iframe');
   await page.getByRole('button', { name: '关闭插件视图' }).click();
+  await page.locator('iframe.extension-view').waitFor({ state: 'detached' });
   await knowledge.click();
   const savedDraft = frame.locator('[data-action="restoreEditorDraft"][data-key="page:向量检索"]');
-  await until(async () => await savedDraft.count() > 0, 'draft recovery survives closing the view');
+  await savedDraft.waitFor({ state: 'attached' });
+  await closeNotifications();
   await frame.locator('#draftShelf > details > summary').focus();
   await page.keyboard.press('Enter');
-  await until(async () => await frame.locator('#draftShelf > details').evaluate(node => node.open), 'draft recovery shelf expanded');
-  await savedDraft.click();
+  await savedDraft.waitFor({ state: 'visible' });
+  await clickWiki(savedDraft);
   await until(async () => (await frame.locator('#pageView [data-field="body"]').inputValue()) === md, 'recovered body is complete');
   await clickWiki(frame.locator('#pageView [data-action="cancelEdit"]'));
   await clickWiki(frame.locator('[data-action="dialogAccept"]'));
