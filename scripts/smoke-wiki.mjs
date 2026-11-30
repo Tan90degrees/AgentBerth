@@ -348,8 +348,22 @@ try {
   await frame.locator('#draftShelf > details > summary').focus();
   await page.keyboard.press('Enter');
   await savedDraft.waitFor({ state: 'visible' });
-  await clickWiki(savedDraft);
-  await until(async () => (await frame.locator('#pageView [data-field="body"]').inputValue()) === md, 'recovered body is complete');
+  await page.evaluate(() => {
+    const reopenedWiki = document.querySelector('iframe.extension-view').contentWindow;
+    window.__wikiDraftRequests = 0;
+    const record = event => {
+      if (event.source === reopenedWiki && event.data?.kind === 'agentberth-plugin-call' && event.data.command === 'editor_draft_download') {
+        window.__wikiDraftRequests++;
+        window.removeEventListener('message', record);
+      }
+    };
+    window.addEventListener('message', record);
+  });
+  await savedDraft.press('Enter');
+  await page.waitForFunction(() => window.__wikiDraftRequests === 1, null, { timeout: 5000 });
+  const recoveredBody = frame.locator('#pageView [data-field="body"]');
+  await recoveredBody.waitFor({ state: 'visible' });
+  assert.equal(await recoveredBody.inputValue(), md, 'recovered body is complete');
   await clickWiki(frame.locator('#pageView [data-action="cancelEdit"]'));
   await clickWiki(frame.locator('[data-action="dialogAccept"]'));
   await clickWiki(frame.locator('[data-action="discardEditorDraft"][data-key="page:向量检索"]'));
