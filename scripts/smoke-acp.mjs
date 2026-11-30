@@ -223,7 +223,27 @@ try{
   await waitForRpc(()=>window.berth.extensions({action:'call',id:'superagent',command:'state'}).then(state=>state.sources[0]?.policy?.enabled));
   const admitted=await page.evaluate(()=>window.berth.extensions({action:'call',id:'example.superagent.source.local',command:'emit',params:{id:'ui-event',threadId:'thread-1',actorId:'alice',title:'Incoming task',text:'Review this request'}}));assert.equal(admitted.accepted,true);await frame.getByRole('button',{name:'任务看板',exact:true}).click();await frame.getByLabel('按管道筛选看板',{exact:true}).selectOption(admitted.deliveries[0].pipelineId);await frame.locator('#boardSummary').filter({hasText:'当前页 1 / 1 项'}).waitFor();assert.equal(await frame.locator('.board-card').count(),1);await frame.getByLabel('按管道筛选看板',{exact:true}).selectOption('');await frame.locator('#boardSummary').filter({hasText:'当前页 '+(expectedBoardIds.length+1)+' / '+(expectedBoardIds.length+1)+' 项'}).waitFor();
   await frame.getByRole('button',{name:/待批准 · 1/}).click();const approval=frame.locator('.approval-card').filter({hasText:'Incoming task'});await approval.waitFor();await page.screenshot({path:`test-results/${packaged?'packaged-':''}superagent-inbox.png`,animations:'disabled'});await approval.getByRole('button',{name:'批准并开始',exact:true}).focus();await approval.getByRole('button',{name:'批准并开始',exact:true}).click();await frame.getByText('没有待批准的请求',{exact:true}).waitFor();await frame.getByRole('button',{name:'查看进行中的任务',exact:true}).click();await frame.locator('.agent-permission-card').waitFor();
-  await frame.getByRole('button',{name:'打开执行会话',exact:true}).click();await conversation.getByRole('button',{name:'允许一次',exact:true}).click();await conversation.getByRole('button',{name:'返回任务并回答',exact:true}).click();await frame.getByRole('button',{name:'确认完成',exact:true}).waitFor();await frame.locator('#replyBox summary').click();await frame.locator('#replyRecipient').filter({hasText:'原请求对话'}).waitFor();await frame.locator('#replyText').fill('Reviewed response from UI');await frame.getByRole('button',{name:'发送回复',exact:true}).click();const sendConfirmation=frame.getByRole('dialog',{name:'确认操作',exact:true});await sendConfirmation.getByText('Reviewed response from UI',{exact:false}).waitFor();await sendConfirmation.getByRole('button',{name:'确认发送',exact:true}).click();await frame.locator('#replyStatus').filter({hasText:'已发送'}).waitFor();
+  await frame.getByRole('button',{name:'打开执行会话',exact:true}).click();
+  await conversation.getByRole('button',{name:'允许一次',exact:true}).click();
+  await conversation.getByRole('button',{name:'返回任务并回答',exact:true}).click();
+  await frame.getByRole('button',{name:'确认完成',exact:true}).waitFor();
+  const closeReplyNotice=page.getByRole('button',{name:'收起通知中心',exact:true});
+  if(await closeReplyNotice.isVisible()){
+    try{await closeReplyNotice.click({timeout:1000});}
+    catch(error){if(error.name!=='TimeoutError'||await closeReplyNotice.isVisible())throw error;}
+  }
+  await frame.locator('#replyBox summary').click();
+  await frame.locator('#replyRecipient').filter({hasText:'原请求对话'}).waitFor();
+  const replyText=frame.locator('#replyText');
+  await replyText.fill('Reviewed response from UI');
+  assert.equal(await replyText.inputValue(),'Reviewed response from UI');
+  const sendReply=frame.getByRole('button',{name:'发送回复',exact:true}).and(frame.locator('#reply:enabled'));
+  await sendReply.focus();
+  await sendReply.press('Enter');
+  const sendConfirmation=frame.getByRole('dialog',{name:'确认操作',exact:true});
+  await sendConfirmation.getByText('Reviewed response from UI',{exact:false}).waitFor();
+  await sendConfirmation.getByRole('button',{name:'确认发送',exact:true}).click();
+  await frame.locator('#replyStatus').filter({hasText:'已发送'}).waitFor();
   await page.locator('.notification-item').filter({hasText:'回复已发送到原渠道'}).waitFor();assert.equal(await frame.locator('#toast').count(),0);await page.getByRole('button',{name:'收起通知中心',exact:true}).click();
   await page.screenshot({path:`test-results/${packaged?'packaged-':''}superagent-source.png`,animations:'disabled'});
   await frame.getByRole('button',{name:'确认完成',exact:true}).click();await frame.locator('#phase').filter({hasText:'已完成'}).waitFor();
