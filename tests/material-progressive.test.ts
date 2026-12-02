@@ -70,10 +70,14 @@ test('full ACP capture walks all pages and retains long events, IDs and workspac
 
 test('native full history bypasses presentation caps while keeping normal previews bounded', async t => {
   const { root } = setup(t), file = path.join(root, 'history.jsonl');
-  const messages = Array.from({ length: 1205 }, (_, index) => ({ type: 'response_item', payload: { type: 'message', role: index % 2 ? 'assistant' : 'user', content: [{ type: 'output_text', text: index === 0 ? 'ORIGINAL-' + 'a'.repeat(50000) : 'message-' + index + '-END' + 'b'.repeat(700) }] } }));
+  const longRecent = 'LONG-RECENT-中\u2028' + '字'.repeat(1100 * 1024);
+  const messages = Array.from({ length: 1205 }, (_, index) => ({ type: 'response_item', payload: { type: 'message', role: index % 2 ? 'assistant' : 'user', content: [{ type: 'output_text', text: index === 0 ? 'ORIGINAL-' + 'a'.repeat(50000) : index === 1203 ? longRecent : 'message-' + index + '-END' + 'b'.repeat(15000) }] } }));
   writeFileSync(file, [{ type: 'session_meta', payload: { id: 'native-full', cwd: root } }, ...messages].map(record => JSON.stringify(record)).join('\n'));
   const preview = await readHistory(file, 'codex', root), complete = await readHistory(file, 'codex', root, { full: true });
   assert.ok(preview.messages.length < 1205); assert.equal(complete.messages.length, 1205);
+  assert.ok(preview.warnings.some(warning => warning.includes('完整记录可导入 Wiki')));
+  assert.equal(preview.messages.at(-2)?.text, longRecent.slice(0, 32768));
+  assert.equal(complete.messages.at(-2)?.text, longRecent);
   assert.equal(complete.messages[0].text.length, 50009); assert.ok(complete.messages.at(-1)!.text.includes('message-1204-END'));
 });
 

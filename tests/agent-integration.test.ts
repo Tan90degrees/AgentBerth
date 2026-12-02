@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { Readable } from 'node:stream';
 import { installAgentHook, integrationRoot } from '../src/main/agent-integration';
 import { createBridge } from '../src/integrations/opencode/bridge';
 import { OpenCodeHistory } from '../src/daemon/opencode-history';
@@ -158,6 +159,8 @@ test('OpenCode history supports both export generations, project filtering and r
     if (args[1] === 'list') return JSON.stringify([{ id: 'one', title: 'First', directory: project, updated: 1000 }, { id: 'foreign', directory: path.dirname(project), updated: 2000 }, { id: 'child', parentID: 'one', directory: project, updated: 3000 }]);
     if (args[0] === 'session') throw new Error('1.x does not support session export');
     return JSON.stringify({ info: { id: 'one', directory: project }, messages: [{ info: { role: 'assistant', time: { created: 1000 } }, parts: [{ type: 'text', text: 'old format' }, { type: 'tool', text: 'PRIVATE_TOOL' }] }] });
+  }, async read<T>(args: string[], _cwd: string, consume: (output: AsyncIterable<Buffer>) => Promise<T>) {
+    return consume(Readable.from([Buffer.from(await this.run(args))]));
   }, async close() {} };
   const history = new OpenCodeHistory(cli as any);
   assert.deepEqual((await history.list(project)).map(item => item.nativeSessionId), ['one']);
@@ -171,8 +174,15 @@ test('OpenCode history supports both export generations, project filtering and r
 
 test('installed OpenCode CLI is resolved without profiles and reads JSON through Windows npm shims', async t => {
   const folder = await temporary(t), file = path.join(folder, process.platform === 'win32' ? 'opencode.cmd' : 'opencode');
-  const payload = JSON.stringify({ info: { id: 'cli-session', directory: folder }, messages: [{ info: { role: 'user' }, parts: [{ type: 'text', text: 'CLI_TEXT' }] }] });
-  await writeFile(file, process.platform === 'win32' ? '@echo off\r\necho ' + payload + '\r\n' : '#!/bin/sh\nprintf \'%s\\n\' \'' + payload.replaceAll("'", "'\\''") + "'\n", { mode: 0o755 });
+  const payload = JSON.stringify({ info: { id: 'cli-session', directory: folder }, messages: [
+    { info: { role: 'assistant' }, parts: [{ type: 'tool', text: 'x'.repeat(17 * 1024 * 1024) }] },
+    { info: { role: 'user' }, parts: [{ type: 'text', text: 'CLI_TEXT' }] },
+  ] });
+  const exportFile = path.join(folder, 'fixture.json');
+  await writeFile(exportFile, payload);
+  const launcher = process.platform === 'win32' ? '@echo off\r\ntype "%~dp0fixture.json"\r\n'
+    : "#!/bin/sh\nexec cat -- '" + exportFile.replaceAll("'", "'\\''") + "'\n";
+  await writeFile(file, launcher, { mode: 0o755 });
   environment(t, { PATH: folder + path.delimiter + process.env.PATH });
   const cli = new AgentCli(); t.after(() => cli.close());
   assert.equal((await new OpenCodeHistory(cli).history('cli-session', folder)).messages[0].text, 'CLI_TEXT');

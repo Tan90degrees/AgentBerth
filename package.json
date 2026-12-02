@@ -25,6 +25,7 @@
     "test:files": "npm run build && node scripts/smoke-files.mjs"
   },
   "dependencies": {
+    "@streamparser/json": "0.0.22",
     "@xterm/addon-fit": "0.11.0",
     "@xterm/addon-serialize": "0.14.0",
     "@xterm/addon-unicode11": "0.9.0",
