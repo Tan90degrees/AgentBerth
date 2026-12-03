@@ -543,11 +543,14 @@ try {
   const layout = await page.locator('.terminal-mount').evaluate(el => {
     const app = el.closest('.app').getBoundingClientRect();
     const titleBar = document.querySelector('.window-titlebar')?.getBoundingClientRect();
+    const sessionTabs = document.querySelector('.session-tabbar')?.getBoundingClientRect();
     // The native title was outside the viewport before adding the colorable
     // overlay. Measure workspace chrome from the same content boundary.
-    return { terminalTop: el.getBoundingClientRect().top - app.top, appTop: app.top, titleBarBottom: titleBar?.bottom ?? 0 };
+    return { terminalTop: el.getBoundingClientRect().top - app.top, tabBarHeight: sessionTabs?.height ?? 0, appTop: app.top, titleBarBottom: titleBar?.bottom ?? 0 };
   });
-  assert.ok(layout.terminalTop <= 150, 'Flat terminal top: ' + layout.terminalTop);
+  assert.ok(layout.tabBarHeight > 0 && layout.tabBarHeight <= 52, 'Session tabs should fit on one compact row: ' + layout.tabBarHeight);
+  const terminalTopWithoutSessionTabs = layout.terminalTop - layout.tabBarHeight;
+  assert.ok(terminalTopWithoutSessionTabs <= 150, 'Flat terminal top excluding the session tab row: ' + terminalTopWithoutSessionTabs);
   assert.equal(layout.appTop, layout.titleBarBottom, 'The title bar must not cover the workbench');
   assert.equal(await page.getByRole('button',{name:'折叠顶部信息',exact:true}).count(),0);
   assert.equal(await page.getByRole('button',{name:'展开顶部信息',exact:true}).count(),0);
