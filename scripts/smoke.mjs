@@ -452,6 +452,7 @@ try {
   await runGit(gitPeer,['pull','--ff-only']);await writeFile(path.join(gitPeer,'remote.txt'),'LIVE_REMOTE_GIT_READY');await runGit(gitPeer,['add','.']);await runGit(gitPeer,['commit','-m','live remote']);await runGit(gitPeer,['push']);
   await page.getByRole('button',{name:'Git 管理 AgentBerth 易用性',exact:true}).click();
   gitDialog=page.getByRole('region',{name:'源代码管理 AgentBerth 易用性',exact:true});
+  await gitDialog.getByText('分支与远端',{exact:true}).click();
   await gitDialog.getByRole('button',{name:'拉取',exact:true}).click();await gitDialog.getByText('已快进拉取远端提交',{exact:true}).waitFor();
   assert.equal(await readFile(path.join(folder,'remote.txt'),'utf8'),'LIVE_REMOTE_GIT_READY');
   await runGit(folder,['branch','feature/live']);await gitDialog.getByRole('button',{name:'刷新状态',exact:true}).click();
