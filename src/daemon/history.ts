@@ -34,7 +34,17 @@ export async function readHistory(file: string, agent: Agent, projectPath: strin
   const extension = agent === 'opencode' ? '.json' : '.jsonl';
   if (path.extname(canonical).toLowerCase() !== extension) throw new Error(`请选择 ${extension} 对话记录`);
   if (!(await stat(canonical)).isFile()) throw new Error('请选择普通的对话记录文件');
-  if (agent === 'opencode') return readOpenCodeHistory(createReadStream(canonical), projectPath, canonical, options.full ?? false);
+  if (agent === 'opencode') {
+    const stream = createReadStream(canonical);
+    const closed = new Promise<void>(resolve => stream.once('close', resolve));
+    try {
+      return await readOpenCodeHistory(stream, projectPath, canonical, options.full ?? false);
+    } finally {
+      // A parse error can end iteration before Windows releases the handle.
+      stream.destroy();
+      await closed;
+    }
+  }
   const full = options.full ?? false;
   const messages = new ConversationPreview(full), events = new ConversationPreview(full);
   const warnings: string[] = [];

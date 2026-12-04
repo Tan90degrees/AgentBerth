@@ -56,16 +56,32 @@ async function assertContinuousTuiBar(page, application) {
     return { x: screen.x, y: screen.y, width: screen.width, height: screen.height, cols: Number(mount.dataset.cols), rows: Number(mount.dataset.rows), renderer: mount.dataset.renderer };
   });
   assert.equal(metrics.renderer, 'webgl', 'Pixel regression requires the accelerated renderer');
-  // The fixture paints a full-cell orange block at column 10 on every interior row.
-  const strip = { x: Math.round(metrics.x + metrics.width / metrics.cols * 9.5), y: Math.ceil(metrics.y + metrics.height / metrics.rows * 3), width: 1, height: Math.floor(metrics.height / metrics.rows * (metrics.rows - 5)) };
+  // The fixture paints column 10 on rows 3 through rows - 2. Sample from
+  // cell center to cell center so fractional layout offsets cannot include
+  // the blank rows bordering the bar. Every interior seam is still checked.
+  const rowHeight = metrics.height / metrics.rows;
+  const top = Math.ceil(metrics.y + rowHeight * 2.5);
+  const bottom = Math.floor(metrics.y + rowHeight * (metrics.rows - 2.5));
+  const strip = { x: Math.round(metrics.x + metrics.width / metrics.cols * 9.5), y: top, width: 1, height: bottom - top };
+  assert.ok(strip.height > 0, 'TUI pixel sample spans multiple rows');
+  let lastCapture;
   await eventually(async () => {
-    const gaps = await application.evaluate(async ({ BrowserWindow }, rect) => {
+    lastCapture = await application.evaluate(async ({ BrowserWindow }, rect) => {
       const image = await BrowserWindow.getAllWindows()[0].webContents.capturePage(rect), bytes = image.toBitmap();
-      let gaps = 0; for (let i = 0; i < bytes.length; i += 4) if (!(bytes[i + 2] > 180 && bytes[i + 1] > 50 && bytes[i + 1] < 170 && bytes[i] < 90)) gaps++;
-      return gaps;
+      let gaps = 0, firstGap = null;
+      for (let i = 0; i < bytes.length; i += 4) {
+        const [blue, green, red] = bytes.subarray(i, i + 3);
+        if (red > 180 && green > 50 && green < 170 && blue < 90) continue;
+        gaps++;
+        firstGap ??= { pixel: i / 4, rgb: [red, green, blue] };
+      }
+      return { size: image.getSize(), pixels: bytes.length / 4, gaps, firstGap };
     }, strip);
-    return gaps === 0;
-  }, 'TUI block scrollbar contains visible gaps between terminal rows');
+    return lastCapture.pixels > 0 && lastCapture.gaps === 0;
+  }, 'TUI block scrollbar contains visible gaps between terminal rows').catch(error => {
+    console.error('TUI pixel diagnostic:', { metrics, strip, lastCapture });
+    throw error;
+  });
 }
 async function eventually(check, description, timeout = 15000) {
   const deadline = Date.now() + timeout;

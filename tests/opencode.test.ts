@@ -33,6 +33,11 @@ test('OpenCode exports import UTF-8 and PowerShell UTF-16LE text, validate proje
   assert.throws(() => launchCommand({ agent: 'opencode', nativeSessionId: 'x; echo bad' } as Session, true), /有效/);
   writeFileSync(file, '{partial');
   await assert.rejects(readHistory(file, 'opencode', folder), /有效 JSON/);
+  // Reject in the first block while unread data remains. The caller can
+  // remove the file immediately after the rejected import on Windows.
+  writeFileSync(file, '{invalid' + ' '.repeat(128 * 1024));
+  await assert.rejects(readHistory(file, 'opencode', folder), /有效 JSON/);
+  rmSync(file);
 });
 
 test('OpenCode launches and resumes through the real shell with exact session arguments', { timeout: 20000 }, async t => {
