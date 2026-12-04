@@ -94,7 +94,7 @@ test('history plugin receives session context, preserves Unicode and validates d
 
 test('plugin import preserves selected path, refresh uses linked identity, and recent text stays bounded', async t => {
   const folder = setup(t); const plugins = new AgentPlugins(); t.after(async () => { await plugins.close(); rmSync(folder, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); });
-  const file = path.join(folder, '历史.jsonl'); writeFileSync(file, '{}');
+  const file = path.join(folder, '历史.jsonl'); writeFileSync(file, JSON.stringify({ text: 'x'.repeat(17 * 1024 * 1024) }));
   const a = adapter(folder, `process.stdout.write(JSON.stringify({version:1,cwd:r.projectPath,path:'ignored',nativeSessionId:'native-123',messages:Array.from({length:20},(_,i)=>({role:'assistant',text:String(i)+'x'.repeat(32000)}))}));`);
   const h = await plugins.history(a, session, folder, file);
   assert.equal(h.path, await realpath(file)); assert.equal(h.messages.length, 16); assert.ok(h.warnings.some(item => item.includes('512 KiB')));

@@ -119,13 +119,13 @@ export class AgentPlugins {
   }
   async history(agent: AgentDefinition, session: Session, projectPath: string, file: string | null, full = false): Promise<History> {
     let canonical: string | null = null;
-    if (file) { canonical = await realpath(file); const info = await stat(canonical); if (!info.isFile() || !full && info.size > 16 * 1024 * 1024) throw new Error('对话文件须小于 16 MiB'); }
+    if (file) { canonical = await realpath(file); const info = await stat(canonical); if (!info.isFile()) throw new Error('请选择普通的对话记录文件'); }
     const parsed = (full ? fullHistoryResult : historyResult).safeParse(await this.call(agent, 'history', session, projectPath, canonical, undefined, full));
     if (!parsed.success) throw new Error('插件历史返回格式无效，请检查 version、cwd、会话 ID 与 messages');
     if (!await matchesProject(parsed.data.cwd, projectPath)) throw new Error('插件对话记录的工作目录与当前项目不一致');
     if (session.nativeSessionId && parsed.data.nativeSessionId !== session.nativeSessionId && !file) throw new Error('插件返回的会话 ID 与已关联会话不一致');
     // The selected file is authoritative; a plugin cannot replace it with another file.
-    if (!canonical && parsed.data.path) { canonical = await realpath(parsed.data.path); const info = await stat(canonical); if (!info.isFile() || !full && info.size > 16 * 1024 * 1024) throw new Error('插件对话文件须小于 16 MiB'); }
+    if (!canonical && parsed.data.path) { canonical = await realpath(parsed.data.path); const info = await stat(canonical); if (!info.isFile()) throw new Error('插件对话路径不是普通文件'); }
     let chars = 0;
     const messages: History['messages'] = [];
     const warnings = [...parsed.data.warnings];

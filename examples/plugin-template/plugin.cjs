@@ -8,7 +8,7 @@ const validId = value => typeof value === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.t
 const same = (a,b) => process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
 async function read(file, projectPath) {
   const info = await fs.stat(file);
-  if (!info.isFile() || info.size > 16 * 1024 * 1024) throw new Error('Transcript must be a file under 16 MiB');
+  if (!info.isFile()) throw new Error('Transcript must be a regular file');
   const data = JSON.parse((await fs.readFile(file,'utf8')).replace(/^\uFEFF/,''));
   if (!validId(data.nativeSessionId) || !Array.isArray(data.messages) || typeof data.cwd !== 'string' || !path.isAbsolute(data.cwd)) throw new Error('Invalid transcript identity or messages');
   if (!same(await fs.realpath(data.cwd),await fs.realpath(projectPath))) throw new Error('Transcript belongs to a different project');
@@ -71,14 +71,21 @@ process.stdin.on('end', async () => {
       }
       const data = await read(file,request.projectPath);
       if (request.session.nativeSessionId && !request.path && data.nativeSessionId !== request.session.nativeSessionId) throw new Error('Conversation ID mismatch');
+      const full = request.full === true;
+      const available = data.messages.filter(message => ['user','assistant'].includes(message.role) && typeof message.text === 'string');
       const messages = []; let bytes = 0;
-      for (const message of data.messages.filter(message => ['user','assistant'].includes(message.role) && typeof message.text === 'string').slice(-1000).reverse()) {
-        const item = {role:message.role,text:message.text.slice(0,32768),timestamp:typeof message.timestamp === 'string' ? message.timestamp : null};
-        bytes += Buffer.byteLength(JSON.stringify(item));
-        if (bytes > 512*1024) break;
-        messages.unshift(item);
+      let partial = !full && available.length > 1000;
+      for (const message of (full ? available : available.slice(-1000)).reverse()) {
+        const text = full ? message.text : message.text.slice(0,32768);
+        if (text.length !== message.text.length) partial = true;
+        const item = {role:message.role,text,timestamp:typeof message.timestamp === 'string' ? message.timestamp : null};
+        if (!full) {
+          bytes += Buffer.byteLength(JSON.stringify(item));
+          if (bytes > 512*1024) { partial = true; break; }
+        }
+        messages.push(item);
       }
-      result = {version:1,cwd:data.cwd,nativeSessionId:data.nativeSessionId,path:file,messages,warnings:bytes>512*1024?['Only recent conversation text is shown.']:[]};
+      result = {version:1,cwd:data.cwd,nativeSessionId:data.nativeSessionId,path:file,messages:messages.reverse(),warnings:partial?['Only recent conversation text is shown.']:[]};
     } else if (request.method === 'resume') {
       const id = request.session.nativeSessionId;
       if (!validId(id)) throw new Error('Invalid native session ID');

@@ -6,6 +6,7 @@ import path from 'node:path';
 import { NativeDiscovery, unambiguousNewHistory, type NativeCandidate } from '../src/daemon/native-discovery';
 import { OpenCodeHistory } from '../src/daemon/opencode-history';
 import { randomUUID } from 'node:crypto';
+import { Readable } from 'node:stream';
 import { DaemonServer } from '../src/daemon/server';
 import { DaemonConnection } from '../src/main/connection';
 import type { History, NativeHistoryPage, Project, Session, State } from '../src/shared/protocol';
@@ -21,6 +22,8 @@ test('exact provider hooks isolate concurrent runs, follow new conversations and
     commands.push(args);
     if (args[1] === 'list') return JSON.stringify([{ id: 'discovered', directory: dir, updated: Date.now(), title: 'Named conversation' }]);
     return JSON.stringify({ info: { id: args.at(-1), directory: dir }, messages: [{ info: { role: 'assistant' }, parts: [{ type: 'text', text: 'FINAL_NATIVE_TEXT' }] }] });
+  }, async read<T>(args: string[], _cwd: string, consume: (output: AsyncIterable<Buffer>) => Promise<T>) {
+    return consume(Readable.from([Buffer.from(await this.run(args))]));
   }, async close() {} };
   const spawn = (_file: string, _args: string[], options: any) => {
     environments.push(options.env); let exit: ((event: { exitCode: number }) => void) | undefined;

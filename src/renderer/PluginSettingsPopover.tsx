@@ -50,10 +50,18 @@ export function PluginSettingsPopover({ request, snapshot, projects, currentProj
   const save = async () => {
     setBusy(true); onError(''); setLocalError('');
     try {
-      if (plugin.manifest.id === 'notes-wiki' && (apiKey || clearKey)) await window.berth.extensions({ action: 'call', id: plugin.manifest.id, command: clearKey ? 'clear_api_key' : 'set_api_key', params: clearKey ? {} : { value: apiKey } });
-      if(separateVision&&(visionKey||clearVisionKey))await window.berth.extensions({action:'call',id:plugin.manifest.id,command:clearVisionKey?'clear_api_key':'set_api_key',params:clearVisionKey?{kind:'vision'}:{kind:'vision',value:visionKey}});
-      await window.berth.extensions({ action: 'configure', id: plugin.manifest.id, config: draft });
-      setApiKey(''); setClearKey(false);setVisionKey('');setClearVisionKey(false);setConnectionStatus('');setSaved(true);
+      if (plugin.manifest.id === 'notes-wiki' && (apiKey || clearKey)) {
+        await window.berth.extensions({ action: 'call', id: plugin.manifest.id, command: clearKey ? 'clear_api_key' : 'set_api_key', params: clearKey ? {} : { value: apiKey } });
+        setApiKey(''); setClearKey(false);
+      }
+      if (separateVision && (visionKey || clearVisionKey)) {
+        await window.berth.extensions({ action: 'call', id: plugin.manifest.id, command: clearVisionKey ? 'clear_api_key' : 'set_api_key', params: clearVisionKey ? { kind: 'vision' } : { kind: 'vision', value: visionKey } });
+        setVisionKey(''); setClearVisionKey(false);
+      }
+      // Wiki reads the current credentials when it creates a model client.
+      // Reloading unchanged settings would contend with commands in the view.
+      if (dirty) await window.berth.extensions({ action: 'configure', id: plugin.manifest.id, config: draft });
+      setConnectionStatus(''); setSaved(true);
     } catch (error) { setLocalError(String(error)); onError(String(error)); }
     finally { setBusy(false); }
   };

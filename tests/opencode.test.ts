@@ -33,6 +33,11 @@ test('OpenCode exports import UTF-8 and PowerShell UTF-16LE text, validate proje
   assert.throws(() => launchCommand({ agent: 'opencode', nativeSessionId: 'x; echo bad' } as Session, true), /有效/);
   writeFileSync(file, '{partial');
   await assert.rejects(readHistory(file, 'opencode', folder), /有效 JSON/);
+  // Reject in the first block while unread data remains. The caller can
+  // remove the file immediately after the rejected import on Windows.
+  writeFileSync(file, '{invalid' + ' '.repeat(128 * 1024));
+  await assert.rejects(readHistory(file, 'opencode', folder), /有效 JSON/);
+  rmSync(file);
 });
 
 test('OpenCode launches and resumes through the real shell with exact session arguments', { timeout: 20000 }, async t => {
@@ -52,9 +57,23 @@ test('OpenCode launches and resumes through the real shell with exact session ar
   await eventually(async () => (await connection.rpc<Attachment>('attach', { sessionId: session.id })).snapshot.includes('OPENCODE_STUB_READY'));
   await connection.rpc('stop', { sessionId: session.id });
   await eventually(async () => (await connection.rpc<State>('state')).sessions[0].latestRun?.status === 'stopped');
-  const file = path.join(folder, 'session.json'); const source = JSON.stringify(exported(folder)); writeFileSync(file, source);
+  const file = path.join(folder, 'session.json');
+  const original = exported(folder);
+  const output = '完整输出\u2028🙂' + '中'.repeat(1024 * 1024);
+  const source = JSON.stringify({ messages: [
+    ...original.messages,
+    { info: { role: 'assistant' }, parts: [{ type: 'tool', text: 'x'.repeat(17 * 1024 * 1024) }, { type: 'text', text: output }] },
+  ], info: original.info });
+  writeFileSync(file, source);
   const history = await connection.rpc<History>('importHistory', { sessionId: session.id, path: file });
   assert.equal(history.nativeSessionId, 'ses_export_demo');
+  assert.equal(history.messages.at(-1)?.text, output.slice(0, 32768));
+  assert.deepEqual(await connection.rpc('refreshHistory', { sessionId: session.id }), history);
+  assert.equal((await connection.rpc<History>('history', { sessionId: session.id, full: true })).messages.at(-1)?.text, output);
+  writeFileSync(file, source + ' {}');
+  await assert.rejects(connection.rpc('refreshHistory', { sessionId: session.id }), /有效 JSON/);
+  assert.deepEqual(await connection.rpc('history', { sessionId: session.id }), history, 'a malformed update leaves the existing association and preview intact');
+  writeFileSync(file, source);
   const resumed = await connection.rpc<Run>('start', { sessionId: session.id, resume: true, cols: 120, rows: 30 });
   assert.equal(resumed.command, 'opencode --session ses_export_demo'); assert.notEqual(resumed.id, first.id);
   await eventually(async () => (await connection.rpc<Attachment>('attach', { sessionId: session.id })).snapshot.includes('OPENCODE_STUB_READY --session ses_export_demo'));

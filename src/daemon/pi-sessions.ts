@@ -1,9 +1,9 @@
-import { createReadStream } from 'node:fs';
 import { open, readdir, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import type { History, HistoryMessage } from '../shared/protocol';
 import { matchesProject } from './history';
+import { ConversationPreview, conversationLines, truncatePreviewMessage } from './history-preview';
 import type { NativeCandidate } from './native-discovery';
 
 const validId = /^[a-zA-Z0-9_-]{1,128}$/;
@@ -89,60 +89,43 @@ export async function discoverPiSessions(project: string, home = homedir(), env 
 
 export async function readPiHistory(file: string, project: string, full = false): Promise<History> {
   const { canonical, identity } = await piSessionFile(file, project);
-  const limit = 16 * 1024 * 1024;
-  if (!full && (await stat(canonical)).size > limit) throw new Error('Pi 对话预览须小于 16 MiB，完整记录仍可导入 Wiki');
-  const stream = createReadStream(canonical, { encoding: 'utf8', ...(full ? {} : { end: limit }) });
-  const tree = new Map<string, Entry>();
-  const linear: HistoryMessage[] = [];
-  let first = true, leaf: string | null = null, incomplete = 0, remainder = '';
-  const consume = (line: string) => {
+  const tree = new Map<string, { parentId: string | null; value: HistoryMessage | null; truncated: boolean }>();
+  const recent = new ConversationPreview(full);
+  let first = true, leaf: string | null = null, incomplete = 0;
+  for await (const line of conversationLines(canonical)) {
     if (first) {
       first = false;
       const current = header(line);
       if (!current || current.id !== identity.id || current.cwd !== identity.cwd || current.legacy !== identity.legacy) throw new Error('Pi 会话头已变化，请重试');
-      return;
+      continue;
     }
-    if (!line.trim()) return;
+    if (!line.trim()) continue;
     const item = entry(line);
-    if (!item) { incomplete++; return; }
+    if (!item) { incomplete++; continue; }
     if (identity.legacy) {
       const value = message(item);
-      if (value) linear.push(value);
+      if (value) recent.add(value);
     } else if (typeof item.id === 'string' && (item.parentId === null || typeof item.parentId === 'string') && !tree.has(item.id)) {
-      tree.set(item.id, item);
+      const original = message(item);
+      const value = original && !full ? truncatePreviewMessage(original) : original;
+      tree.set(item.id, { parentId: item.parentId, value, truncated: value !== original });
       leaf = item.id;
     } else incomplete++;
-  };
-  // JSONL is LF-framed. U+2028 and U+2029 can occur within a valid JSON string.
-  for await (const chunk of stream) {
-    const parts = (remainder + chunk).split('\n');
-    remainder = parts.pop()!;
-    for (const line of parts) consume(line);
   }
-  if (remainder) consume(remainder);
-  const branch: HistoryMessage[] = [];
+  if (first) throw new Error('Pi 会话头已变化，请重试');
+  const branch: { value: HistoryMessage; truncated: boolean }[] = [];
   const seen = new Set<string>();
   for (let id: string | null = leaf; id !== null;) {
     const item = tree.get(id);
     if (!item || seen.has(id)) { incomplete++; break; }
     seen.add(id);
-    const value = message(item);
-    if (value) branch.push(value);
-    id = item.parentId ?? null;
+    if (item.value) branch.push({ value: item.value, truncated: item.truncated });
+    id = item.parentId;
   }
-  const selected = identity.legacy ? linear : branch.reverse();
-  let chars = 0;
-  const recent: HistoryMessage[] = [];
-  for (let i = selected.length - 1; i >= 0 && (full || recent.length < 1000); i--) {
-    const value = selected[i];
-    const content = full ? value.text : value.text.slice(0, 32768);
-    if (!full && chars + content.length > 512 * 1024) break;
-    chars += content.length;
-    recent.push({ ...value, text: content });
-  }
+  for (const { value, truncated } of branch.reverse()) recent.add(value, truncated);
   const warnings = incomplete ? ['部分 Pi 原生记录损坏或尚未写完'] : [];
-  if (!full && (recent.length < selected.length || selected.some(value => value.text.length > 32768))) warnings.push('仅显示最近的对话文本，完整记录可导入 Wiki');
-  return { path: canonical, nativeSessionId: identity.id, messages: recent.reverse(), warnings };
+  if (recent.truncated) warnings.push('仅显示最近的对话文本，完整记录可导入 Wiki');
+  return { path: canonical, nativeSessionId: identity.id, messages: recent.messages, warnings };
 }
 
 function shellName(executable: string): string {
