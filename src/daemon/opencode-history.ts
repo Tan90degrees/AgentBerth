@@ -1,5 +1,5 @@
 import { AgentCli } from './agent-cli';
-import { matchesProject, parseOpenCodeHistory } from './history';
+import { matchesProject, readOpenCodeHistory } from './history';
 import type { NativeCandidate } from './native-discovery';
 
 export class OpenCodeHistory {
@@ -18,10 +18,10 @@ export class OpenCodeHistory {
   }
   async history(id: string, project: string, full = false) {
     if (!/^[a-zA-Z0-9_-]{1,128}$/.test(id)) throw new Error('无效的 OpenCode 会话 ID');
-    let value;
-    try { value = JSON.parse(await this.cli.run(['session', 'export', id], project, full ? Infinity : undefined)); }
-    catch { value = JSON.parse(await this.cli.run(['export', id], project, full ? Infinity : undefined)); }
-    const history = await parseOpenCodeHistory(value, project, null, { full });
+    const parse = (stdout: AsyncIterable<Buffer>) => readOpenCodeHistory(stdout, project, null, full);
+    let history;
+    try { history = await this.cli.read(['session', 'export', id], project, parse); }
+    catch { history = await this.cli.read(['export', id], project, parse); }
     if (history.nativeSessionId !== id) throw new Error('OpenCode 返回的会话 ID 与选择不一致');
     return history;
   }

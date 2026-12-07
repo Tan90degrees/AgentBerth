@@ -56,16 +56,32 @@ async function assertContinuousTuiBar(page, application) {
     return { x: screen.x, y: screen.y, width: screen.width, height: screen.height, cols: Number(mount.dataset.cols), rows: Number(mount.dataset.rows), renderer: mount.dataset.renderer };
   });
   assert.equal(metrics.renderer, 'webgl', 'Pixel regression requires the accelerated renderer');
-  // The fixture paints a full-cell orange block at column 10 on every interior row.
-  const strip = { x: Math.round(metrics.x + metrics.width / metrics.cols * 9.5), y: Math.ceil(metrics.y + metrics.height / metrics.rows * 3), width: 1, height: Math.floor(metrics.height / metrics.rows * (metrics.rows - 5)) };
+  // The fixture paints column 10 on rows 3 through rows - 2. Sample from
+  // cell center to cell center so fractional layout offsets cannot include
+  // the blank rows bordering the bar. Every interior seam is still checked.
+  const rowHeight = metrics.height / metrics.rows;
+  const top = Math.ceil(metrics.y + rowHeight * 2.5);
+  const bottom = Math.floor(metrics.y + rowHeight * (metrics.rows - 2.5));
+  const strip = { x: Math.round(metrics.x + metrics.width / metrics.cols * 9.5), y: top, width: 1, height: bottom - top };
+  assert.ok(strip.height > 0, 'TUI pixel sample spans multiple rows');
+  let lastCapture;
   await eventually(async () => {
-    const gaps = await application.evaluate(async ({ BrowserWindow }, rect) => {
+    lastCapture = await application.evaluate(async ({ BrowserWindow }, rect) => {
       const image = await BrowserWindow.getAllWindows()[0].webContents.capturePage(rect), bytes = image.toBitmap();
-      let gaps = 0; for (let i = 0; i < bytes.length; i += 4) if (!(bytes[i + 2] > 180 && bytes[i + 1] > 50 && bytes[i + 1] < 170 && bytes[i] < 90)) gaps++;
-      return gaps;
+      let gaps = 0, firstGap = null;
+      for (let i = 0; i < bytes.length; i += 4) {
+        const [blue, green, red] = bytes.subarray(i, i + 3);
+        if (red > 180 && green > 50 && green < 170 && blue < 90) continue;
+        gaps++;
+        firstGap ??= { pixel: i / 4, rgb: [red, green, blue] };
+      }
+      return { size: image.getSize(), pixels: bytes.length / 4, gaps, firstGap };
     }, strip);
-    return gaps === 0;
-  }, 'TUI block scrollbar contains visible gaps between terminal rows');
+    return lastCapture.pixels > 0 && lastCapture.gaps === 0;
+  }, 'TUI block scrollbar contains visible gaps between terminal rows').catch(error => {
+    console.error('TUI pixel diagnostic:', { metrics, strip, lastCapture });
+    throw error;
+  });
 }
 async function eventually(check, description, timeout = 15000) {
   const deadline = Date.now() + timeout;
@@ -397,10 +413,62 @@ try {
   assert.equal(original.status, 'running');
   if (process.platform === 'win32') assert.deepEqual(before.windowsPty, { backend: 'conpty', buildNumber: Number(os.release().split('.')[2]) });
   assert.match(original.shell, process.platform === 'win32' ? /cmd\.exe$/i : /bash$/);
+  step('switch and dismiss cross-project tabs without stopping their terminal processes');
+  {
+    const rpc = (method, params) => page.evaluate(input => window.berth.rpc(input.method, input.params), { method, params });
+    const secondFolder = path.join(folder, 'session-tab-project');
+    await mkdir(secondFolder);
+    const secondProject = await rpc('createProject', { name: 'Second workspace', path: secondFolder });
+    const second = await rpc('createSession', { projectId: secondProject.id, title: 'Cross-project CLI', agent: 'shell' });
+    const secondRun = await rpc('start', { sessionId: second.id, cols: 90, rows: 24 });
+    const openTabs = page.getByRole('tablist', { name: '已打开会话', exact: true });
+    const mainTab = openTabs.getByRole('tab', { name: /^后台驻留验证 · AgentBerth 易用性 · 运行中/ });
+    const secondTab = openTabs.getByRole('tab', { name: /^Cross-project CLI · Second workspace · 运行中/ });
+    const picker = page.getByRole('combobox', { name: '所有打开或在后台运行的会话', exact: true });
+    const current = tab => tab.and(page.locator('[aria-selected="true"]'));
+    await secondTab.waitFor();
+    await page.getByLabel('搜索项目和会话', { exact: true }).fill('missing sidebar result');
+    await page.locator('.projects .project-item').waitFor({ state: 'hidden' });
+    await mainTab.focus();
+    await page.keyboard.press('ArrowRight');
+    await current(secondTab).waitFor();
+    await page.keyboard.press('Delete');
+    await current(mainTab).waitFor();
+    await secondTab.waitFor({ state: 'detached' });
+    await picker.locator('optgroup[label="后台运行"] option').filter({ hasText: 'Cross-project CLI' }).waitFor({ state: 'attached' });
+    await page.reload();
+    await current(mainTab).waitFor();
+    assert.equal(await secondTab.count(), 0, 'A dismissed run must stay in the background after reload');
+    await picker.selectOption(second.id);
+    await current(secondTab).waitFor();
+    const sameRun = (await rpc('state')).sessions.find(item => item.id === second.id).latestRun;
+    assert.equal(sameRun.id, secondRun.id);
+    assert.equal(sameRun.pid, secondRun.pid);
+    await page.getByRole('button', { name: /^关闭标签 · 后台驻留验证/ }).click();
+    await current(secondTab).waitFor();
+    await page.getByRole('button', { name: /^关闭标签 · Cross-project CLI/ }).click();
+    await page.getByRole('heading', { name: '选择会话', exact: true }).waitFor();
+    assert.equal(await openTabs.getByRole('tab').count(), 0);
+    assert.equal(await picker.evaluate(node => node === document.activeElement), true);
+    await picker.selectOption(shellSession.id);
+    await current(mainTab).waitFor();
+    const stopSecond = async () => {
+      await rpc('stop', { sessionId: second.id });
+      const state = await rpc('state');
+      assert.equal(state.sessions.find(item => item.id === second.id).latestRun.status, 'stopped');
+    };
+    await stopSecond();
+    await rpc('start', { sessionId: second.id, cols: 90, rows: 24 });
+    await secondTab.waitFor();
+    await stopSecond();
+    await rpc('deleteProject', { projectId: secondProject.id });
+    await openTabs.getByRole('tab', { name: /^Cross-project CLI/ }).waitFor({ state: 'detached' });
+  }
   step('Git pull, sync and branch switching remain available with a live terminal and preserve PTY/input/output');
   await runGit(gitPeer,['pull','--ff-only']);await writeFile(path.join(gitPeer,'remote.txt'),'LIVE_REMOTE_GIT_READY');await runGit(gitPeer,['add','.']);await runGit(gitPeer,['commit','-m','live remote']);await runGit(gitPeer,['push']);
   await page.getByRole('button',{name:'Git 管理 AgentBerth 易用性',exact:true}).click();
   gitDialog=page.getByRole('region',{name:'源代码管理 AgentBerth 易用性',exact:true});
+  await gitDialog.getByText('分支与远端',{exact:true}).click();
   await gitDialog.getByRole('button',{name:'拉取',exact:true}).click();await gitDialog.getByText('已快进拉取远端提交',{exact:true}).waitFor();
   assert.equal(await readFile(path.join(folder,'remote.txt'),'utf8'),'LIVE_REMOTE_GIT_READY');
   await runGit(folder,['branch','feature/live']);await gitDialog.getByRole('button',{name:'刷新状态',exact:true}).click();
@@ -492,11 +560,14 @@ try {
   const layout = await page.locator('.terminal-mount').evaluate(el => {
     const app = el.closest('.app').getBoundingClientRect();
     const titleBar = document.querySelector('.window-titlebar')?.getBoundingClientRect();
+    const sessionTabs = document.querySelector('.session-tabbar')?.getBoundingClientRect();
     // The native title was outside the viewport before adding the colorable
     // overlay. Measure workspace chrome from the same content boundary.
-    return { terminalTop: el.getBoundingClientRect().top - app.top, appTop: app.top, titleBarBottom: titleBar?.bottom ?? 0 };
+    return { terminalTop: el.getBoundingClientRect().top - app.top, tabBarHeight: sessionTabs?.height ?? 0, appTop: app.top, titleBarBottom: titleBar?.bottom ?? 0 };
   });
-  assert.ok(layout.terminalTop <= 150, 'Flat terminal top: ' + layout.terminalTop);
+  assert.ok(layout.tabBarHeight > 0 && layout.tabBarHeight <= 52, 'Session tabs should fit on one compact row: ' + layout.tabBarHeight);
+  const terminalTopWithoutSessionTabs = layout.terminalTop - layout.tabBarHeight;
+  assert.ok(terminalTopWithoutSessionTabs <= 150, 'Flat terminal top excluding the session tab row: ' + terminalTopWithoutSessionTabs);
   assert.equal(layout.appTop, layout.titleBarBottom, 'The title bar must not cover the workbench');
   assert.equal(await page.getByRole('button',{name:'折叠顶部信息',exact:true}).count(),0);
   assert.equal(await page.getByRole('button',{name:'展开顶部信息',exact:true}).count(),0);

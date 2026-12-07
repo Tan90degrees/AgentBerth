@@ -65,6 +65,7 @@ test('Pi preview bounds do not apply to full history and legacy linear records s
   t.after(() => rm(tmp, { recursive: true, force: true, maxRetries: 5 }));
   const file = path.join(tmp, 'legacy.jsonl');
   await writeFile(file, lines([session('legacy', tmp, 1),
+    { type: 'message', message: { role: 'toolResult', content: 'x'.repeat(17 * 1024 * 1024) } },
     ...Array.from({ length: 1001 }, (_, i) => ({ type: 'message', message: { role: 'user', content: 'msg ' + i } })),
     message('long', null, 'assistant', '字'.repeat(50000)),
   ]));

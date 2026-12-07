@@ -43,8 +43,9 @@ import { getWorkspaceState, publishWorkspaceState, useStableCallback, useWorkspa
 import { matchesSession, ProjectTree, ResizableSidebar } from './WorkspaceSidebar';
 import { ActivityBar } from './ActivityBar';
 import { handleTabKeyDown } from './tab-navigation';
+import { SessionTabs, sessionTabId } from './SessionTabs';
+import { dismissSessionTab, isLiveSession as active, isTabDismissed, loadSessionTabs, openSessionTab, reconcileSessionTabs, sessionTabsKey } from './session-tabs';
 
-const active = (session: Session) => ['running', 'stopping'].includes(session.latestRun?.status ?? '');
 const FileBrowser = lazy(() => import('./FileBrowser'));
 const GitDiffPreview = lazy(() => import('./GitDiffPreview'));
 const TaskArtifactPreview = lazy(() => import('./TaskArtifactPreview'));
@@ -63,6 +64,11 @@ export function App({sshWindow=false}: {sshWindow?: boolean}) {
   const workspaceProjects=useMemo(()=>orderSidebarItems(state.projects.filter(project=>!project.remoteWorkspace),sidebarOrder.projects),[state.projects,sidebarOrder.projects]);
   const [projectId, setProjectId] = useState(() => readStored('berth.project') ?? '');
   const [sessionId, setSessionId] = useState(() => readStored('berth.session') ?? '');
+  const [sessionTabs, setSessionTabs] = useState(loadSessionTabs);
+  // Preserve the empty project view after the last tab closes.
+  const emptySessionProject = useRef(sessionId ? null : projectId);
+  const workbenchHeader = useRef<HTMLElement>(null);
+  const focusWorkbenchHeader = useCallback(() => workbenchHeader.current?.focus(), []);
   const [selectedWorktreePath, setSelectedWorktreePath] = useState<string | null>(null);
   const [sidebarCollapsed,setSidebarCollapsed]=useState(()=>readStored('berth.sidebarCollapsed')==='true');
   useEffect(()=>{if(!sshWindow)saveStored('berth.sidebarCollapsed',String(sidebarCollapsed));},[sidebarCollapsed]);
@@ -189,13 +195,34 @@ export function App({sshWindow=false}: {sshWindow?: boolean}) {
     return ()=>{active=false;};
   },[connected,enhancedAcp,sshWindow]);
   const sidebarSessions = useMemo(()=>{const groups=new Map<string,Session[]>();for(const session of state.sessions)if(!session.remote&&!session.owner&&!archiveIds.has(session.id)){const group=groups.get(session.projectId)??[];group.push(session);groups.set(session.projectId,group);}return [...groups].flatMap(([id,sessions])=>orderSidebarItems(sessions,sidebarOrder.sessions[id]??[]));},[state.sessions,sidebarOrder.sessions,archiveIds]);
+  const tabProjects = useMemo(() => new Map(workspaceProjects.map(item => [item.id, item])), [workspaceProjects]);
+  const tabSessions = useMemo(() => new Map(sidebarSessions.filter(item => tabProjects.has(item.projectId)).map(item => [item.id, item])), [sidebarSessions, tabProjects]);
+  const openedTabs = useMemo(() => sessionTabs.opened.flatMap(id => {
+    const item = tabSessions.get(id);
+    return item ? [item] : [];
+  }), [sessionTabs.opened, tabSessions]);
+  const backgroundTabs = useMemo(() => [...tabSessions.values()].filter(item => active(item) && isTabDismissed(sessionTabs, item)), [tabSessions, sessionTabs]);
   const projectSessions = useMemo(() => state.sessions.filter(item => item.projectId === projectId && !item.remote&&!item.owner), [state.sessions, projectId]);
   const session = projectSessions.find(item => item.id === sessionId);
+  const hasSessionView = page === 'workspace' && !extensionView;
+  const activeTabId = hasSessionView && openedTabs.some(item => item.id === sessionId) ? sessionId : undefined;
+  useEffect(() => {
+    if (!sshWindow && hasLoadedState && !loading) setSessionTabs(previous => reconcileSessionTabs(previous, tabSessions));
+  }, [tabSessions, hasLoadedState, loading, sshWindow]);
+  useEffect(() => {
+    if (sshWindow || loading || !hasLoadedState || !hasSessionView) return;
+    const selected = tabSessions.get(sessionId);
+    if (!selected) return;
+    setSessionTabs(previous => isTabDismissed(previous, selected) ? previous : openSessionTab(previous, sessionId));
+  }, [sessionId, hasSessionView, tabSessions, hasLoadedState, loading, sshWindow]);
+  useEffect(() => {
+    if (!sshWindow && hasLoadedState && !loading) saveStored(sessionTabsKey, JSON.stringify(sessionTabs));
+  }, [sessionTabs, hasLoadedState, loading, sshWindow]);
   useEffect(() => { setSelectedWorktreePath(session?.worktreePath ?? null); }, [session?.id, session?.worktreePath]);
   const viewedTerminals = useMemo(() => page === 'workspace' ? [
-    ...(!sshWindow && project && session && tab === 'terminal' && terminalVisible && connected ? [session.id] : []),
+    ...(!sshWindow && !extensionView && project && session && tab === 'terminal' && terminalVisible && connected ? [session.id] : []),
     ...(sshOpen && (!sshWindowState.detached||sshWindow) && connected ? [sshSessionId] : []),
-  ] : [], [page, project?.id, session?.id, session?.latestRun?.status, tab, terminalVisible, connected, sshOpen, sshSessionId, sshWindowState.detached]);
+  ] : [], [page, extensionView, project?.id, session?.id, session?.latestRun?.status, tab, terminalVisible, connected, sshOpen, sshSessionId, sshWindowState.detached]);
   const unread = useTerminalActivity(state.sessions, viewedTerminals);
   const localUnread = sidebarSessions.some(value => unread.has(value.id));
   const sshUnread = state.sessions.some(value => value.remote && unread.has(value.id));
@@ -227,10 +254,12 @@ export function App({sshWindow=false}: {sshWindow?: boolean}) {
   }, []);
   useEffect(() => { if (!loading && !workspaceProjects.some(item => item.id === projectId)) setProjectId(workspaceProjects[0]?.id ?? ''); }, [workspaceProjects, projectId, loading]);
   useEffect(() => {
-    if (sshWindow || loading || projectSessions.some(item => item.id === sessionId)) return;
+    if (sshWindow || loading || !hasLoadedState || projectSessions.some(item => item.id === sessionId)) return;
+    if (!sessionId && emptySessionProject.current === projectId) return;
     const saved = remembered.current[projectId];
-    setSessionId(projectSessions.find(item => item.id === saved)?.id ?? projectSessions[0]?.id ?? '');
-  }, [state.sessions, projectId, sessionId, loading]);
+    const available = (item: Session) => tabSessions.has(item.id) && !isTabDismissed(sessionTabs, item);
+    setSessionId(projectSessions.find(item => item.id === saved && available(item))?.id ?? projectSessions.find(available)?.id ?? '');
+  }, [tabSessions, projectSessions, projectId, sessionId, sessionTabs, hasLoadedState, loading, sshWindow]);
   useEffect(() => {
     if (sshWindow || loading) return;
     const valid = new Set(state.sessions.map(item => item.id));
@@ -268,8 +297,41 @@ export function App({sshWindow=false}: {sshWindow?: boolean}) {
   useEffect(()=>{if(!sshWindow&&!loading)setSidebarOrder(previous=>reconcileSidebarOrder(previous,state.projects.filter(project=>!project.remoteWorkspace).map(project=>project.id),state.sessions.filter(session=>!session.remote&&!session.owner)));},[state.projects,state.sessions,loading,sshWindow]);
   useEffect(()=>{if(!sshWindow&&!loading)saveStored('berth.sidebarOrder',JSON.stringify(sidebarOrder));},[sidebarOrder,loading,sshWindow]);
   const expandProject = useCallback((id: string) => {setCollapsed(previous => previous.includes(id) ? previous.filter(item => item !== id) : previous);setSearchCollapsed(previous=>previous?.filter(item=>item!==id)??null);}, []);
-  const selectProject = useCallback((id: string) => { setExtensionView(null); setProjectId(id); setSelectedWorktreePath(null); setSearch(''); setFilter('all'); setPage('workspace'); setError(''); }, []);
-  const selectSession = useCallback((projectId: string, sessionId: string, withinFeature=false) => { const target=getWorkspaceState().sessions.find(item=>item.id===sessionId);if(target?.owner){setPage('workspace');setExtensionView(previous=>withinFeature&&previous?.pluginId===target.owner!.pluginId?{...previous,sessionId:target.id}:{pluginId:target.owner!.pluginId,viewId:'tasks',taskId:target.owner!.taskId,sessionId:target.id});return;}setExtensionView(null); setSelectedWorktreePath(target?.worktreePath ?? null); if(target?.remote){selectSsh(sessionId);setSshOpen(true);setPage('workspace');return;} setProjectId(projectId); setSessionId(sessionId); setPage('workspace'); setTab('terminal'); setError(''); expandProject(projectId); }, [expandProject]);
+  const selectProject = useCallback((id: string) => { emptySessionProject.current = null; setExtensionView(null); setProjectId(id); setSelectedWorktreePath(null); setSearch(''); setFilter('all'); setPage('workspace'); setError(''); }, []);
+  const selectSession = useCallback((projectId: string, sessionId: string, withinFeature=false) => {
+    const target = getWorkspaceState().sessions.find(item => item.id === sessionId);
+    if (target?.owner) {
+      const owner = target.owner;
+      setPage('workspace');
+      setExtensionView(previous => withinFeature && previous?.pluginId === owner.pluginId
+        ? { ...previous, sessionId: target.id }
+        : { pluginId: owner.pluginId, viewId: 'tasks', taskId: owner.taskId, sessionId: target.id });
+      return;
+    }
+    setExtensionView(null);
+    setSelectedWorktreePath(target?.worktreePath ?? null);
+    if (target?.remote) { selectSsh(sessionId); setSshOpen(true); setPage('workspace'); return; }
+    emptySessionProject.current = null;
+    setSessionTabs(previous => openSessionTab(previous, sessionId));
+    setProjectId(projectId);
+    setSessionId(sessionId);
+    setPage('workspace');
+    setTab('terminal');
+    setTerminalVisible(true);
+    setError('');
+    expandProject(projectId);
+  }, [expandProject]);
+  const openWorkspaceSessionTab = (item: Session) => selectSession(item.projectId, item.id);
+  const closeWorkspaceSessionTab = (item: Session, adjacent?: Session) => {
+    setSessionTabs(previous => dismissSessionTab(previous, item));
+    if (sessionId !== item.id) return;
+    if (hasSessionView && adjacent) openWorkspaceSessionTab(adjacent);
+    else {
+      emptySessionProject.current = projectId;
+      setSessionId('');
+      if (hasSessionView) setTab('terminal');
+    }
+  };
   useEffect(()=>{
     if(sshWindow)return;
     return window.berth.onEvent(event=>{
@@ -557,10 +619,12 @@ export function App({sshWindow=false}: {sshWindow?: boolean}) {
 
     <main className={extensionView&&page==='workspace'?'main extension-active':'main'}>
       {(busy || Object.keys(pendingActions).length > 0) && <div className="action-progress" role="progressbar" aria-label="正在处理" />}
-      <header className="topbar workbench-header" data-session-id={page==='workspace'&&!extensionView?session?.id:undefined} aria-label="工作区信息">
+      <header className="topbar workbench-header" ref={workbenchHeader} tabIndex={-1} data-session-id={hasSessionView?session?.id:undefined} aria-label="工作区信息">
         <div className="workbench-identity">{page==='workspace'&&extensionView&&selectedExtension?<h1>{selectedExtension.manifest.views.find(v=>v.id===extensionView.viewId)?.title}</h1>:page==='workspace'&&project?<><h1 className="project-name" title={project.name+'\n'+(selectedWorktreePath??project.path)}>{project.name}</h1><span className="workbench-separator" aria-hidden="true">/</span><h2 className="workbench-session-title" title={session?session.title+' · '+(session.service?'服务终端':agentNames[session.agent]):undefined}>{tab==='preview'?'文件预览':session?.title??'项目工作区'}</h2>{session&&tab!=='preview'&&<span className={`badge ${active(session)?'live-badge':''}`}>{statusNames[session.latestRun?.status??'']??'待启动'}</span>}</>:<span className="workbench-page-title">AgentBerth</span>}</div>
         <div className="topbar-status"><NotificationCenter notices={notices} open={notificationOpen} onOpenChange={changeNotificationOpen} onDismiss={closeNotice} onClear={()=>setNotices([])} onCopy={text=>void copyText(text,'通知')} />{features.ssh&&state.apiVersion>=21&&<button type="button" className={`workbench-control ssh-toggle${!sshWindowState.detached&&sshOpen&&page==='workspace'?' selected':''}`} aria-label={sshRunning>0?`SSH 面板，${sshRunning} 个连接`:'SSH 面板'} aria-expanded={!sshWindowState.detached&&sshOpen&&page==='workspace'} aria-controls="ssh-workspace-dock" onClick={()=>{if(sshWindowState.detached){void changeSshWindow('open').catch(reason=>setError(String(reason)));return;}setSshOpen(previous=>page!=='workspace'||!previous);setPage('workspace');}} title={sshWindowState.detached?'SSH 已在独立窗口中，点击前往':sshRunning>0?`${sshRunning} 个 SSH 连接正在运行`:undefined}><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3m6 0h4"/></svg><span className="workbench-control-label">SSH</span>{sshUnread&&<span className="workbench-output-indicator" role="img" aria-label="SSH 有新输出" title="SSH 有新输出"/>}{sshRunning>0&&<span className="ssh-count" aria-hidden="true">{sshRunning>99?'99+':sshRunning}</span>}</button>}{features.git && page === 'workspace' && !extensionView && project && <GitBranch key={`${project.id}:${project.path}:${selectedWorktreePath ?? 'main'}`} project={project} enabled={connected && state.apiVersion >= 13} worktreePath={selectedWorktreePath} onOpen={() => openGit(project)} />}<button type="button" className={`workbench-control status-summary${statusOpen ? ' selected' : ''}`} aria-label={`运行状态详情 · 本机终端 ${running-sshRunning} / ${state.maxActiveTerminals}`} aria-expanded={statusOpen} onClick={() => { setNotificationOpen(false); setStatusOpen(value => !value); }}><span className={`dot ${connected ? 'live' : ''}`} /><span className="status-label">本机</span><span>{state.apiVersion>=27?`${running-sshRunning} / ${state.maxActiveTerminals}`:`${running} 个终端`}</span><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="m3 5 3 3 3-3" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round"/></svg></button><div className="status-popover" data-native-overlay={statusOpen?'status':undefined} hidden={!statusOpen} role="group" aria-label="运行状态详情"><div className="status-detail"><span>SSH 连接</span><strong>{sshRunning} / {state.maxSshTerminals}</strong></div><div className="status-detail"><span>后台服务</span><strong>{connected ? '已连接' : '未连接'}</strong></div>{page==='workspace'&&!extensionView&&session&&active(session)&&<div className="status-detail"><span>当前会话</span><ResourceBadge scope="session" id={session.id} runId={session.latestRun?.id} full/></div>}<div className="status-detail"><span>偏好与更多</span><button type="button" className="text-button" onClick={() => { setStatusOpen(false); setPage('settings'); }}>打开设置</button></div></div>{page==='workspace'&&extensionView&&<button type="button" className="icon-button workbench-control" aria-label="关闭插件视图" title="关闭插件视图" onClick={()=>setExtensionView(null)}>×</button>}</div>
       </header>
+      {!loading && hasLoadedState && <SessionTabs opened={openedTabs} background={backgroundTabs} projects={tabProjects} activeId={activeTabId}
+        unread={unread} onOpen={openWorkspaceSessionTab} onClose={closeWorkspaceSessionTab} onEmptyFocus={focusWorkbenchHeader} />}
       {extensionView&&selectedExtension&&page==='workspace'&&<section className="extension-page"><div className="extension-task-document" hidden={!!extensionView.sessionId}><ExtensionView key={selectedExtension.manifest.id+':'+selectedExtension.generation} plugin={selectedExtension} viewId={extensionView.viewId} initialTaskId={extensionView.taskId} onArtifact={(location,opener)=>setArtifactPreview({location,opener})} suspended={!!artifactPreview||!!modal||quickOpen||shortcutsOpen||!!treeMenu||!!pluginSettingsRequest||notificationOpen||statusOpen||!!extensionView.sessionId} onError={setError}/></div>{extensionView.sessionId&&(()=>{const internal=state.sessions.find(value=>value.id===extensionView.sessionId&&value.owner?.pluginId===selectedExtension.manifest.id);return internal?<section className="extension-owned-conversation" aria-label="Superagent 内部会话"><header><button className="subtle" onClick={()=>setExtensionView(previous=>previous?{...previous,sessionId:undefined}:null)}>← 返回任务</button><strong>{internal.title}</strong></header><AcpConversation key={internal.id} session={internal} connected={connected} task={{title:internal.title,label:state.agentActivities?.find(activity=>activity.taskId===internal.owner?.taskId&&activity.pluginId===internal.owner?.pluginId)?.label??'任务内部会话',onOpen:()=>setExtensionView(previous=>previous?{...previous,sessionId:undefined}:null)}} onOpenFile={(path,line)=>{setExtensionView(null);setProjectId(internal.projectId);setSelectedWorktreePath(internal.worktreePath??null);setRightSidebarView('files');setRightSidebarCollapsed(false);setPage('workspace');setFilesActivated(true);setFileTarget({projectId:internal.projectId,query:path+(line?':'+line:''),nonce:++fileTargetSequence.current});setTab('preview');}}/></section>:<div className="empty-page">内部会话已删除<button onClick={()=>setExtensionView(previous=>previous?{...previous,sessionId:undefined}:null)}>返回任务</button></div>;})()}</section>}
       {!hasLoadedState && error ? <div className="empty-page startup-failure" role="alert">
         <h2>无法连接工作空间</h2>
@@ -574,7 +638,8 @@ export function App({sshWindow=false}: {sshWindow?: boolean}) {
 
       </div> : loading ? <WorkspaceSkeleton /> : <><div className="plugins-host" hidden={page !== 'plugins'}>{page === 'plugins' && <PluginCenter tab={pluginTab} onTabChange={setPluginTab} projects={workspaceProjects} currentProjectId={projectId} apiVersion={state.apiVersion} openPluginId={requestedPlugin} onOpenHandled={()=>setRequestedPlugin(null)} onError={setError}/>}</div><div className="settings-host" hidden={page !== 'settings'}>{page === 'settings' && <SettingsPage projects={workspaceProjects} currentProjectId={projectId} connected={connected} apiVersion={state.apiVersion} agents={state.agents ?? []} settings={state.settings} draft={draftDirty ? settingsDraft!.value : state.settings} onChange={value => setSettingsDraft(JSON.stringify(value) === JSON.stringify(state.settings) ? null : { base: state.settings, value })} onDiscard={() => { setSettingsDraft(null); setError(''); }} conflict={draftConflict} onError={setError} error={error} platform={state.platform} busy={busy} disabled={manageDisabled} restartDisabled={busy || !connected} running={running} onSave={async (value: Settings) => { const result = await perform<Settings>('saveSettings', { ...value }); if (result !== undefined) { setSettingsDraft(null); return true; } return false; }} onRestart={() => openModal('restart')} />}</div><div className="workbench-split" hidden={page !== 'workspace'||!!extensionView||!features.workspace}><div className="workspace-host" hidden={!project&&sshOpen}>{!project ? <div className="empty-page welcome"><div className="welcome-symbol"><Icon kind="terminal" /></div><h1>项目工作台</h1>{/* Projects and sessions are discoverable through the primary actions. */}<div className="welcome-actions"><button className="primary" onClick={newProject} disabled={manageDisabled}><Icon kind="plus" />添加第一个项目</button><button className="subtle" onClick={() => void window.berth.openExternal('https://github.com/Tan90degrees/AgentBerth/blob/main/README.md').catch(reason => setError(String(reason)))}>查看使用说明</button></div><button type="button" className="text-button welcome-shortcuts-link" onClick={openShortcuts}>查看键盘快捷键<kbd>Ctrl+/</kbd></button></div> : <>
 
-        <section className="workspace">
+        <section className="workspace" id="workspace-session-view" role={activeTabId ? 'tabpanel' : undefined}
+          aria-labelledby={activeTabId ? sessionTabId(activeTabId) : undefined}>
           <div className="session-content">
 
             {session && tab !== 'preview' && !matchesSession(session, project, deferredSearch, filter, agentNames) && <div className="filter-notice">当前会话不在筛选结果中</div>}

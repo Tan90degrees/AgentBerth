@@ -570,8 +570,11 @@ try {
   step('full snapshot rollback removes additions and supports undo');
 
   await clickWiki(frame.locator('.tabs [data-tab="settings"]'));await clickWiki(frame.locator('#openPluginSettings'));
+  const wikiGeneration=()=>page.evaluate(async()=> (await window.berth.rpc('state')).extensions.plugins.find(plugin=>plugin.manifest.id==='notes-wiki').generation);
+  const generationBeforeKeySave=await wikiGeneration();
   const modelPopover=page.getByRole('dialog',{name:'配置插件 · 笔记 Wiki',exact:true});await modelPopover.getByLabel('图片 API Key',{exact:true}).fill('sk-image-window-ABCD');await modelPopover.getByRole('button',{name:'保存配置',exact:true}).click();
   await modelPopover.getByRole('status').filter({hasText:'已保存，即时生效'}).waitFor();const savedModels=await call('status');assert.ok(savedModels.model.visionKeyHint.endsWith('ABCD'));assert.ok(savedModels.model.keyHint.endsWith('test'));assert.equal(await modelPopover.getByLabel('图片 API Key',{exact:true}).inputValue(),'');
+  assert.equal(await wikiGeneration(),generationBeforeKeySave,'Saving credentials alone must keep the current Wiki view mounted');
   await modelPopover.getByRole('button',{name:'测试图片连接',exact:true}).click();await modelPopover.getByRole('status').filter({hasText:'图片模型连接成功'}).waitFor();await modelPopover.getByRole('button',{name:'关闭配置面板',exact:true}).click();
   step('model popover saves the image key separately and tests its independent endpoint');
   assert.equal((await frame.locator('#error').innerText()).trim(), '', 'no command errors in the view');
