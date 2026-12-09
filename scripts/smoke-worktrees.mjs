@@ -95,8 +95,11 @@ async function checkInvestigations(page, { folder, root, project, session, run }
     throw new Error('Timed out waiting for ' + description);
   }
   const tools = await rpc('createProject', { name: 'Diagnostics fixture', path: second });
-  const open = () => page.getByRole('button', { name: '排查任务', exact: true }).click();
   const board = () => page.getByRole('region', { name: '排查任务', exact: true });
+  const open = async () => {
+    await page.getByRole('button', { name: '排查任务', exact: true }).click();
+    await board().waitFor();
+  };
   const detail = () => board().getByRole('article', { name: 'Inspect memory', exact: true });
   await open();
   await board().getByRole('button', { name: '＋ 新建排查任务', exact: true }).click();
@@ -131,6 +134,7 @@ async function checkInvestigations(page, { folder, root, project, session, run }
   await writeFile(path.join(checkout, 'base.txt'), 'task modification');
   await open();
   await codeRepo().getByRole('button', { name: '查看改动', exact: true }).click();
+  await board().waitFor({ state: 'hidden' });
   await page.getByRole('button', { name: '查看未暂存差异 base.txt', exact: true }).waitFor();
   assert.equal(await readFile(path.join(root, 'base.txt'), 'utf8'), 'base');
 
