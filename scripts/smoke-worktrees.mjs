@@ -85,6 +85,15 @@ async function checkInvestigations(page, { folder, root, project, session, run }
   await git(second, 'add', '.');
   await git(second, 'commit', '-m', 'diagnostics fixture');
   const rpc = (method, params) => page.evaluate(({ method, params }) => window.berth.rpc(method, params), { method, params });
+  async function until(read, description) {
+    const deadline = Date.now() + 20000;
+    while (Date.now() < deadline) {
+      const result = await read();
+      if (result) return result;
+      await new Promise(resolve => setTimeout(resolve, 75));
+    }
+    throw new Error('Timed out waiting for ' + description);
+  }
   const tools = await rpc('createProject', { name: 'Diagnostics fixture', path: second });
   const open = () => page.getByRole('button', { name: '排查任务', exact: true }).click();
   const board = () => page.getByRole('region', { name: '排查任务', exact: true });
@@ -108,9 +117,10 @@ async function checkInvestigations(page, { folder, root, project, session, run }
   await cli.getByLabel('会话名称').fill('Isolation CLI');
   await cli.getByRole('button', { name: '创建并启动' }).click();
   await cli.waitFor({ state: 'hidden' });
-  const cliId = await page.waitForFunction(async () => (await window.berth.rpc('state')).sessions.find(item => item.title === 'Isolation CLI' && item.latestRun?.status === 'running')?.id);
-  const id = await cliId.jsonValue();
-  const terminal = (await rpc('state', {})).sessions.find(item => item.id === id);
+  const terminal = await until(async () => (await rpc('state', {})).sessions.find(
+    item => item.title === 'Isolation CLI' && item.latestRun?.status === 'running'
+  ), 'the task CLI to start');
+  const id = terminal.id;
   assert.equal(terminal.worktreePath, checkout);
   await page.waitForFunction(id => document.querySelector('.workbench-header')?.getAttribute('data-session-id') === id, id);
 
@@ -134,7 +144,7 @@ async function checkInvestigations(page, { folder, root, project, session, run }
   await toolsRepo().getByRole('button', { name: /退出码 7/ }).waitFor();
   await detail().getByLabel('排查笔记').fill('Needs follow-up');
   await detail().getByRole('button', { name: '保存笔记' }).click();
-  await page.waitForFunction(async () => (await window.berth.rpc('investigations', { action: 'list' })).some(item => item.notes === 'Needs follow-up'));
+  await until(async () => (await rpc('investigations', { action: 'list' })).some(item => item.id === task.id && item.notes === 'Needs follow-up'), 'saved task notes');
   const confirm = page.waitForEvent('dialog');
   const archive = detail().getByRole('button', { name: '归档任务', exact: true }).click();
   const dialog = await confirm;

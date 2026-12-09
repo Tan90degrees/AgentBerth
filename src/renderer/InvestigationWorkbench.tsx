@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { createPortal } from 'react-dom';
 import { Dialog } from './Dialog';
 import { readStored, saveStored } from './storage';
 import { isLiveSession } from './session-tabs';
@@ -377,7 +378,7 @@ export function InvestigationWorkbench({ visible, connected, projects, sessions,
         </form>
       </article> : <div className="investigation-detail investigation-empty">{archived ? '归档的任务可以重新打开' : '新建任务后，可从这里切换仓库和会话'}</div>}
     </div>
-    {visible && creating && <CreateInvestigation projects={projects} connected={connected} opener={opener.current} onClose={() => setCreating(false)}
-      onCreated={task => { update(task); choose(task.id); setArchived(false); setCreating(false); void prepare(task, task.repos.filter(repo => !repo.checkout)); }}/>}
+    {visible && creating && createPortal(<CreateInvestigation projects={projects} connected={connected} opener={opener.current} onClose={() => setCreating(false)}
+      onCreated={task => { update(task); choose(task.id); setArchived(false); setCreating(false); void prepare(task, task.repos.filter(repo => !repo.checkout)); }}/>, document.body)}
   </section>;
 }
