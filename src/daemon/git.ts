@@ -114,6 +114,12 @@ export class GitWorkspace {
     if(!item||item.prunable)throw new Error('所选 Worktree 已不存在或不属于当前项目，请重新选择工作区');
     return realpath(item.workingPath);
   }
+  async resolveCommit(cwd: string, ref: string): Promise<string> {
+    const resolved = (await this.command(cwd, ['rev-parse', '--verify', '--quiet', '--end-of-options', ref + '^{commit}'], false, undefined, [0, 1])).trim();
+    if (!/^[a-f0-9]{40,64}$/.test(resolved)) throw new Error('起始分支或提交不存在');
+    return resolved;
+  }
+
   async createWorktree(cwd:string,branch:string,createBranch=true,baseRef?:string):Promise<GitWorktree>{
     const status=await this.status(cwd);this.requireRepository(status);
     if(status.operation||status.conflicts)throw new Error('仓库存在未完成的 Git 操作或冲突，请处理后再创建 Worktree');
@@ -125,10 +131,7 @@ export class GitWorkspace {
       const branches=(await this.command(status.root,['for-each-ref','--format=%(refname:lstrip=2)','refs/heads/'])).split(/\r?\n/).filter(Boolean);
       if(createBranch&&branches.includes(branch))throw new Error(`本地分支 ${branch} 已存在；请选择已有分支，或换一个新分支名称`);
       if(!createBranch&&!branches.includes(branch))throw new Error(`本地分支 ${branch} 不存在，请刷新后选择已有分支`);
-      if(baseRef){
-        const resolved=(await this.command(status.root,['rev-parse','--verify','--quiet',baseRef+'^{commit}'],false,undefined,[0,1])).trim();
-        if(!/^[a-f0-9]{40,64}$/.test(resolved))throw new Error('起始分支或提交不存在');
-      }
+      if(baseRef)await this.resolveCommit(status.root,baseRef);
       const slug=branch.replaceAll('/','-').replace(/[^a-zA-Z0-9._-]/g,'-').replace(/^-+|-+$/g,'')||'worktree';
       const stem=`${path.basename(status.root)}-${slug}`;
       let target=path.resolve(path.dirname(status.root),stem);

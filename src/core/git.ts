@@ -2,10 +2,13 @@ import type { Context } from 'cordis';
 import type { DaemonServer, Client } from '../daemon/server';
 import type { Request } from '../shared/protocol';
 import path from 'node:path';
-export const methods=["gitStatus","gitWorktrees","gitCreateWorktree","gitRemoveWorktree","gitDiff","gitOperation"] as const;
+import { investigationRoutes } from './investigations';
+export const methods=["gitStatus","gitWorktrees","gitCreateWorktree","gitRemoveWorktree","gitDiff","gitOperation","investigations"] as const;
 export function mount(ctx:Context,server:DaemonServer){
  const host=server.gitCorePort();
+ const investigations=investigationRoutes(host);
  server.registerCoreRoutes(ctx,methods,async(request:Request,client:Client)=>{switch(request.method){
+      case 'investigations': return investigations(request.params);
       case 'gitStatus': {
         const project=host.store.project(request.params.projectId);
         const cwd=await host.git.resolveWorktree(project.path,request.params.worktreePath);

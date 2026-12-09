@@ -42,6 +42,8 @@ import { getWorkspaceState, publishWorkspaceState, useStableCallback, useWorkspa
 
 import { matchesSession, ProjectTree, ResizableSidebar } from './WorkspaceSidebar';
 import { ActivityBar } from './ActivityBar';
+import { InvestigationWorkbench } from './InvestigationWorkbench';
+import { INVESTIGATION_API_VERSION, type InvestigationInspection, type InvestigationRepo } from '../shared/investigations';
 import { handleTabKeyDown } from './tab-navigation';
 import { SessionTabs, sessionTabId } from './SessionTabs';
 import { dismissSessionTab, isLiveSession as active, isTabDismissed, loadSessionTabs, openSessionTab, reconcileSessionTabs, sessionTabsKey } from './session-tabs';
@@ -95,7 +97,7 @@ export function App({sshWindow=false}: {sshWindow?: boolean}) {
   const openGit = (value: Project) => { setExtensionView(null);setRightSidebarView('git');setRightSidebarCollapsed(false);if (value.id !== projectId) setSelectedWorktreePath(null);setProjectId(value.id);setPage('workspace'); };
   useEffect(() => { setGitPreview(null); }, [projectId]);
   const openPath = useCallback((query: string) => { setExtensionView(null);setRightSidebarView('files');setRightSidebarCollapsed(false);setPage('workspace');setFilesActivated(true);setFileTarget({ projectId, query, nonce: ++fileTargetSequence.current }); }, [projectId]);
-  const [page, setPage] = useState<'workspace' | 'settings' | 'plugins'>('workspace');
+  const [page, setPage] = useState<'workspace' | 'settings' | 'plugins' | 'investigations'>('workspace');
   const [pluginTab,setPluginTab] = useState<PluginCenterTab>(()=>readStored('berth.pluginTab')==='agents'?'agents':'installed');
   const [requestedPlugin,setRequestedPlugin]=useState<string|null>(null);
   // In-page plugin config: opened from an extension view's 设置 button. Plugins
@@ -218,7 +220,7 @@ export function App({sshWindow=false}: {sshWindow?: boolean}) {
   useEffect(() => {
     if (!sshWindow && hasLoadedState && !loading) saveStored(sessionTabsKey, JSON.stringify(sessionTabs));
   }, [sessionTabs, hasLoadedState, loading, sshWindow]);
-  useEffect(() => { setSelectedWorktreePath(session?.worktreePath ?? null); }, [session?.id, session?.worktreePath]);
+  useEffect(() => { if (session) setSelectedWorktreePath(session.worktreePath ?? null); }, [session?.id, session?.worktreePath]);
   const viewedTerminals = useMemo(() => page === 'workspace' ? [
     ...(!sshWindow && !extensionView && project && session && tab === 'terminal' && terminalVisible && connected ? [session.id] : []),
     ...(sshOpen && (!sshWindowState.detached||sshWindow) && connected ? [sshSessionId] : []),
@@ -414,6 +416,24 @@ export function App({sshWindow=false}: {sshWindow?: boolean}) {
   }
   function newSession(id = projectId, selectedPath: string | null = id === projectId ? selectedWorktreePath : null) { const selected=state.settings.defaultAgent;const fallback=selected==='custom'||['codex','claude','opencode','pi'].includes(selected)&&!extensionEnabled(state.extensions,'agent.'+selected)||selected.startsWith('agent:')&&!state.agents?.some(item=>item.id===selected&&(item.acp||item.sourceId?.startsWith('ext.')));sessionForm({ title: '', agent: fallback?'shell':selected, command: state.settings.defaultAgent === 'custom' ? state.settings.defaultCommand : state.agents?.find(item => item.id === state.settings.defaultAgent)?.command ?? '', terminal: null, startNow: true, worktreePath: selectedPath }, false, { projectId: id }); }
   const openAcpSetup=()=>{setRequestedPlugin(null);setPluginTab('agents');setPage('plugins');};
+  function newInvestigationSession(repo: InvestigationRepo, checkout: InvestigationInspection, taskTitle: string, service: boolean) {
+    const title = (taskTitle + (service ? ' · 验证' : '')).slice(0, 92);
+    const names = state.sessions.filter(item => item.projectId === repo.projectId).map(item => item.title);
+    sessionForm({
+      title: nextSessionTitle(title, names), agent: 'shell', command: '', terminal: null,
+      startNow: true, worktreePath: checkout.path, service,
+    }, false, { projectId: repo.projectId, investigation: { title: taskTitle, path: checkout.path, service } });
+  }
+  function openInvestigationGit(repo: InvestigationRepo, checkout: InvestigationInspection) {
+    const target = workspaceProjects.find(project => project.id === repo.projectId);
+    if (!target) return;
+    selectProject(target.id);
+    emptySessionProject.current = target.id;
+    setSessionId('');
+    setSelectedWorktreePath(checkout.path === target.path ? null : checkout.path);
+    setRightSidebarView('git');
+    setRightSidebarCollapsed(false);
+  }
   function newAcpSession(id=projectId){
     const agent=acpAgents.find(item=>item.id===state.settings.defaultAgent)??acpAgents[0];
     if(!agent){openAcpSetup();return;}
@@ -602,7 +622,7 @@ export function App({sshWindow=false}: {sshWindow?: boolean}) {
 
   return <PluginNoticeContext.Provider value={(name,notice)=>notify(name+'：'+notice.message,undefined,notice.level)}><ExtensionsContext.Provider value={state.extensions}><div className={sshWindow?"ssh-window app":"app"}>
     {!sshWindow&&<><ResourceMonitor enabled={features.resources && connected && state.apiVersion >= HOST_METRICS_API_VERSION} />
-    <ActivityBar snapshot={state.extensions} activities={state.agentActivities} sessionUnread={localUnread} selected={page==='workspace'?extensionView:null} sessionSelected={page==='workspace'&&!extensionView} sidebarCollapsed={sidebarCollapsed} draftDirty={draftDirty} appearance={features.appearance?<AppearanceToggle/>:undefined} onSessions={()=>{setExtensionView(null);setPage('workspace');setSidebarCollapsed(false);}} onToggleSidebar={()=>setSidebarCollapsed(value=>{if(extensionView)saveStored('berth.viewSidebar:'+extensionView.pluginId,String(!value));return !value;})} onSelect={stableSelectView} onManage={stableOpenPlugins} onSettings={()=>{setPage('settings');setError('');}} />
+    <ActivityBar snapshot={state.extensions} activities={state.agentActivities} sessionUnread={localUnread} selected={page==='workspace'?extensionView:null} sessionSelected={page==='workspace'&&!extensionView} investigationsSelected={page==='investigations'} onInvestigations={state.apiVersion >= INVESTIGATION_API_VERSION ? () => { setExtensionView(null); setPage('investigations'); } : undefined} sidebarCollapsed={sidebarCollapsed} draftDirty={draftDirty} appearance={features.appearance?<AppearanceToggle/>:undefined} onSessions={()=>{setExtensionView(null);setPage('workspace');setSidebarCollapsed(false);}} onToggleSidebar={()=>setSidebarCollapsed(value=>{if(extensionView)saveStored('berth.viewSidebar:'+extensionView.pluginId,String(!value));return !value;})} onSelect={stableSelectView} onManage={stableOpenPlugins} onSettings={()=>{setPage('settings');setError('');}} />
     <ResizableSidebar collapsed={sidebarCollapsed} side="left">
       <div id="sidebar-content" className="sidebar-content" hidden={sidebarCollapsed}>
         <div className="brand"><img className="brand-mark" src={appIcon} alt="" /><div><strong>AgentBerth</strong><small>泊栈 · 项目开发工作台</small></div></div>
@@ -636,7 +656,11 @@ export function App({sshWindow=false}: {sshWindow?: boolean}) {
           <button type="button" className="subtle" onClick={() => void window.berth.quitDesktop()}>仅退出界面</button>
         </div>
 
-      </div> : loading ? <WorkspaceSkeleton /> : <><div className="plugins-host" hidden={page !== 'plugins'}>{page === 'plugins' && <PluginCenter tab={pluginTab} onTabChange={setPluginTab} projects={workspaceProjects} currentProjectId={projectId} apiVersion={state.apiVersion} openPluginId={requestedPlugin} onOpenHandled={()=>setRequestedPlugin(null)} onError={setError}/>}</div><div className="settings-host" hidden={page !== 'settings'}>{page === 'settings' && <SettingsPage projects={workspaceProjects} currentProjectId={projectId} connected={connected} apiVersion={state.apiVersion} agents={state.agents ?? []} settings={state.settings} draft={draftDirty ? settingsDraft!.value : state.settings} onChange={value => setSettingsDraft(JSON.stringify(value) === JSON.stringify(state.settings) ? null : { base: state.settings, value })} onDiscard={() => { setSettingsDraft(null); setError(''); }} conflict={draftConflict} onError={setError} error={error} platform={state.platform} busy={busy} disabled={manageDisabled} restartDisabled={busy || !connected} running={running} onSave={async (value: Settings) => { const result = await perform<Settings>('saveSettings', { ...value }); if (result !== undefined) { setSettingsDraft(null); return true; } return false; }} onRestart={() => openModal('restart')} />}</div><div className="workbench-split" hidden={page !== 'workspace'||!!extensionView||!features.workspace}><div className="workspace-host" hidden={!project&&sshOpen}>{!project ? <div className="empty-page welcome"><div className="welcome-symbol"><Icon kind="terminal" /></div><h1>项目工作台</h1>{/* Projects and sessions are discoverable through the primary actions. */}<div className="welcome-actions"><button className="primary" onClick={newProject} disabled={manageDisabled}><Icon kind="plus" />添加第一个项目</button><button className="subtle" onClick={() => void window.berth.openExternal('https://github.com/Tan90degrees/AgentBerth/blob/main/README.md').catch(reason => setError(String(reason)))}>查看使用说明</button></div><button type="button" className="text-button welcome-shortcuts-link" onClick={openShortcuts}>查看键盘快捷键<kbd>Ctrl+/</kbd></button></div> : <>
+      </div> : loading ? <WorkspaceSkeleton /> : <>
+        {!sshWindow && state.apiVersion >= INVESTIGATION_API_VERSION && <InvestigationWorkbench visible={page === 'investigations'} connected={connected}
+          projects={workspaceProjects} sessions={state.sessions} platform={state.platform} onSession={openWorkspaceSessionTab}
+          onNewSession={newInvestigationSession} onGit={openInvestigationGit} onCopyPath={path => void copyText(path, '工作区路径')} onError={setError}/>}
+        <div className="plugins-host" hidden={page !== 'plugins'}>{page === 'plugins' && <PluginCenter tab={pluginTab} onTabChange={setPluginTab} projects={workspaceProjects} currentProjectId={projectId} apiVersion={state.apiVersion} openPluginId={requestedPlugin} onOpenHandled={()=>setRequestedPlugin(null)} onError={setError}/>}</div><div className="settings-host" hidden={page !== 'settings'}>{page === 'settings' && <SettingsPage projects={workspaceProjects} currentProjectId={projectId} connected={connected} apiVersion={state.apiVersion} agents={state.agents ?? []} settings={state.settings} draft={draftDirty ? settingsDraft!.value : state.settings} onChange={value => setSettingsDraft(JSON.stringify(value) === JSON.stringify(state.settings) ? null : { base: state.settings, value })} onDiscard={() => { setSettingsDraft(null); setError(''); }} conflict={draftConflict} onError={setError} error={error} platform={state.platform} busy={busy} disabled={manageDisabled} restartDisabled={busy || !connected} running={running} onSave={async (value: Settings) => { const result = await perform<Settings>('saveSettings', { ...value }); if (result !== undefined) { setSettingsDraft(null); return true; } return false; }} onRestart={() => openModal('restart')} />}</div><div className="workbench-split" hidden={page !== 'workspace'||!!extensionView||!features.workspace}><div className="workspace-host" hidden={!project&&sshOpen}>{!project ? <div className="empty-page welcome"><div className="welcome-symbol"><Icon kind="terminal" /></div><h1>项目工作台</h1>{/* Projects and sessions are discoverable through the primary actions. */}<div className="welcome-actions"><button className="primary" onClick={newProject} disabled={manageDisabled}><Icon kind="plus" />添加第一个项目</button><button className="subtle" onClick={() => void window.berth.openExternal('https://github.com/Tan90degrees/AgentBerth/blob/main/README.md').catch(reason => setError(String(reason)))}>查看使用说明</button></div><button type="button" className="text-button welcome-shortcuts-link" onClick={openShortcuts}>查看键盘快捷键<kbd>Ctrl+/</kbd></button></div> : <>
 
         <section className="workspace" id="workspace-session-view" role={activeTabId ? 'tabpanel' : undefined}
           aria-labelledby={activeTabId ? sessionTabId(activeTabId) : undefined}>

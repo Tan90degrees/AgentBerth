@@ -251,7 +251,7 @@ export function WorktreePicker({
   const [actionError, setActionError] = useState('');
   const main = data.worktrees.find(item => item.main);
   useEffect(() => {
-    if (!data.loading && value && data.worktrees.length && !data.worktrees.some(item => !item.main && item.workingPath === value)) onChange(null);
+    if (!data.loading && value && data.worktrees.length && !data.worktrees.some(item => item.workingPath === value)) onChange(null);
   }, [data.loading, data.worktrees, value, onChange]);
 
   async function create(branch: string, createBranch: boolean, baseRef?: string) {
@@ -269,7 +269,7 @@ export function WorktreePicker({
 
   return <section className="worktree-picker" aria-label="会话工作区">
     <label>Git 工作区
-      <select aria-label="Git 工作区" value={value ?? ''} disabled={disabled || !enabled || data.loading} onChange={event => onChange(event.target.value || null)}>
+      <select aria-label="Git 工作区" value={value === main?.workingPath ? '' : value ?? ''} disabled={disabled || !enabled || data.loading} onChange={event => onChange(event.target.value || null)}>
         <option value="">主工作区{main?.branch ? ' · ' + main.branch : ''}</option>
         {data.worktrees.filter(item => !item.main).map(item => <option key={item.path} value={item.workingPath}>{item.branch ?? '游离 HEAD'} · {item.workingPath}</option>)}
       </select>

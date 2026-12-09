@@ -1,6 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process';
+import {randomUUID} from 'node:crypto';
 import {promisify} from 'node:util';
 import {mkdtemp,mkdir,writeFile,readFile,rm,realpath} from 'node:fs/promises';
 import path from 'node:path';
@@ -9,6 +10,8 @@ import {GitWorkspace,parseGitStatus,gitMessage} from '../src/daemon/git';
 import {DaemonServer} from '../src/daemon/server';
 import {DaemonConnection} from '../src/main/connection';
 import type {Attachment,GitOperation,GitStatus,GitResult,GitWorktree,Project,Session,Run,State} from '../src/shared/protocol';
+
+import type { Investigation, InvestigationInspection, InvestigationRequest } from '../src/shared/investigations';
 
 const execute=promisify(execFile);
 async function git(cwd:string,...args:string[]){return(await execute('git',['-c','core.autocrlf=false','-c','commit.gpgsign=false','-C',cwd,...args],{encoding:'utf8',windowsHide:true})).stdout.trim();}
@@ -187,6 +190,72 @@ test('Worktree RPCs persist session association, launch in the selected director
     await connection.rpc('gitRemoveWorktree',{projectId:project.id,path:created.path,deleteSessions:true});
     assert.equal((await connection.rpc<State>('state')).sessions.some(item=>item.id===session.id),false);
     assert.equal((await connection.rpc<GitWorktree[]>('gitWorktrees',{projectId:project.id})).length,1);
+  } finally {
+    connection.close();
+    await server.close();
+  }
+});
+
+test('investigations isolate parallel checkouts, resume partial setup and preserve user work across archive and restart', { timeout: 60000 }, async t => {
+  const { dir, a, b } = await fixture(t);
+  const data = path.join(dir, 'investigation-data');
+  let server = new DaemonServer(data);
+  let connection = await DaemonConnection.open(await server.listen(), () => {});
+  const investigate = <T = Investigation>(params: InvestigationRequest) => connection.rpc<T>('investigations', params);
+  try {
+    const code = await connection.rpc<Project>('createProject', { name: 'Code', path: a });
+    const tools = await connection.rpc<Project>('createProject', { name: 'Tools', path: b });
+    const firstId = randomUUID(), secondId = randomUUID();
+    const codeHead = await git(a, 'rev-parse', 'HEAD');
+    const first = await investigate({ action: 'create', taskId: firstId, title: 'Memory', repos: [
+      { projectId: code.id, mode: 'new', baseRef: codeHead },
+      { projectId: tools.id, mode: 'new', baseRef: 'refs/heads/diagnostics' },
+    ] });
+    await investigate({ action: 'create', taskId: secondId, title: 'Rendering', repos: [{ projectId: code.id, mode: 'new' }] });
+    const firstReady = await investigate({ action: 'prepare', taskId: first.id, projectId: code.id });
+    const secondReady = await investigate({ action: 'prepare', taskId: secondId, projectId: code.id });
+    const left = firstReady.repos[0].checkout!, right = secondReady.repos[0].checkout!;
+    assert.ok(left.branch && right.branch && left.branch !== right.branch);
+    const failed = await investigate({ action: 'prepare', taskId: first.id, projectId: tools.id });
+    assert.equal(failed.repos[0].checkout?.path, left.path);
+    assert.match(failed.repos[1].error ?? '', /起始分支或提交不存在/);
+    await git(b, 'branch', 'diagnostics', 'HEAD');
+    const ready = await investigate({ action: 'prepare', taskId: first.id, projectId: tools.id });
+    assert.ok(ready.repos[1].checkout?.path);
+    assert.equal(ready.repos[1].error, undefined);
+    await writeFile(path.join(left.path, 'base.txt'), 'left\n');
+    await writeFile(path.join(right.path, 'base.txt'), 'right\n');
+    assert.equal(await readFile(path.join(a, 'base.txt'), 'utf8'), 'base\n');
+    assert.equal(await git(a, 'rev-parse', 'HEAD'), codeHead);
+    assert.equal(await readFile(path.join(right.path, 'base.txt'), 'utf8'), 'right\n');
+    assert.equal((await investigate<InvestigationInspection>({ action: 'inspect', taskId: first.id, projectId: code.id })).changes, 1);
+    assert.deepEqual((await investigate({ action: 'prepare', taskId: first.id, projectId: code.id })).repos[0].checkout, left);
+
+    const shell = await connection.rpc<Session>('createSession', { projectId: code.id, title: 'Memory shell', agent: 'shell', worktreePath: left.path });
+    const run = await connection.rpc<Run>('start', { sessionId: shell.id, cols: 100, rows: 30 });
+    await investigate({ action: 'saveNotes', taskId: first.id, notes: 'Observed in Code', expected: '' });
+    const archived = await investigate({ action: 'archive', taskId: first.id, archived: true });
+    assert.equal(archived.archived, true);
+    assert.equal((await connection.rpc<State>('state')).sessions.find(item => item.id === shell.id)?.latestRun?.id, run.id);
+    assert.equal(await readFile(path.join(left.path, 'base.txt'), 'utf8'), 'left\n');
+    await connection.rpc('stop', { sessionId: shell.id });
+
+    const imported = randomUUID();
+    await investigate({ action: 'create', taskId: imported, title: 'Existing checkout', repos: [{ projectId: code.id, mode: 'existing', worktreePath: right.path }] });
+    assert.match((await investigate({ action: 'prepare', taskId: imported, projectId: code.id })).repos[0].error ?? '', /已关联/);
+    const clone = randomUUID();
+    await investigate({ action: 'create', taskId: clone, title: 'Existing clone', repos: [{ projectId: tools.id, mode: 'existing', worktreePath: null }] });
+    assert.equal((await investigate({ action: 'prepare', taskId: clone, projectId: tools.id })).repos[0].checkout?.path, await realpath(b));
+
+    connection.close();
+    await server.close();
+    server = new DaemonServer(data);
+    connection = await DaemonConnection.open(await server.listen(), () => {});
+    const restored = (await investigate<Investigation[]>({ action: 'list' })).find(item => item.id === first.id)!;
+    assert.equal(restored.notes, 'Observed in Code');
+    assert.equal(restored.archived, true);
+    assert.deepEqual(restored.repos[0].checkout, left);
+    assert.equal((await investigate({ action: 'archive', taskId: first.id, archived: false })).archived, false);
   } finally {
     connection.close();
     await server.close();
