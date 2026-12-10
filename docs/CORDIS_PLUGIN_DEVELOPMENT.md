@@ -53,6 +53,8 @@
 
 `definition` 与原有 Agent 配置一致：`name`、`command`、可选 `resumeCommand`、`integration: codex|claude|opencode`、`skills:{project,user}`、`plugin`。Skills 的项目路径必须为相对目录，用户路径为绝对路径或 `~/`；仅声明 CLI 真正使用的位置。历史脚本应作为 Cordis 插件包内的资源，通过 `plugin` 字段声明，不再使用独立的 Agent 类型导入入口。使用 `__dirname` 指向包内历史适配脚本；`plugin.runtime: node` 使用应用自带运行时。注册 ID 在更新中保持不变，应用为其派生稳定 Agent ID，已有会话和默认项不因重载变更。
 
+使用旧版 JSON 历史示例的插件若提示 `Transcript must be a file under 16 MiB`，需要更新插件包内的历史脚本。当前[示例 JSON 适配器](../examples/plugin-template/plugin.cjs)处理最大 128 MiB（含）的对话文件。沿用现有插件 ID、Agent 注册 ID 和 CLI 配置，更新历史读取与发现的文件大小预算。开发目录在插件中心点击「重新加载」，已安装 ZIP 则安装同 ID 的新版插件包。
+
 ## UI 与桌面入口
 
 HTML 视图通过独立本地协议加载，置于无 Node 的 sandbox iframe，不能联网或直接访问工作台。用 `await window.agentberth.call(command, params)` 调用**自己的**命令；不要加载外部 JS/CSS。sidebar / panel 入口显示在侧边栏并在主区打开，settings 视图在插件配置弹窗中展示，不再内嵌到设置页的插件卡片。主程序校验消息来源，不允许视图指定其他插件 ID。

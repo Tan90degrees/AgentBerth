@@ -157,7 +157,7 @@ AgentBerth 不安装 Agent 本体、模型、依赖或账号。CLI 必须已安�
 }
 ```
 
-cwd 必须来自原生记录且对应当前项目，不能仅为了通过验证抄写输入 projectPath。原生 ID 仅允许 1–128 个字母、数字、下划线、连字符；CLI 使用其他 ID 字符时可用可逆 base64url 编码，并在 resume 中还原。自动读取必须保持已关联 ID。消息只取用户/助手的可读文本，排除工具载荷、系统提示和终端 ANSI；去重并按时间排序。最近最多 1000 条，每条不超过 32768 字符，总文本按 512 KiB 裁剪并给出 warnings。path 可省略或 null，返回实际文件时须是有效完整路径、文件小于 16 MiB。返回对象/消息不可添加未知字段。
+cwd 必须来自原生记录且对应当前项目，不能仅为了通过验证抄写输入 projectPath。原生 ID 仅允许 1–128 个字母、数字、下划线、连字符；CLI 使用其他 ID 字符时可用可逆 base64url 编码，并在 resume 中还原。自动读取必须保持已关联 ID。消息只取用户/助手的可读文本，排除工具载荷、系统提示和终端 ANSI；去重并按时间排序。最近最多 1000 条，每条不超过 32768 字符，总文本按 512 KiB 裁剪并给出 warnings。path 可省略或 null，返回实际文件时须是有效的绝对路径。原生对话文件的读取上限由适配器决定，示例 JSON 适配器支持最大 128 MiB（含）。返回对象/消息不可添加未知字段。
 
 warnings 只返回与本次读取有关的限制或诊断，正常排除其他项目不必逐文件警告；无效文件或扫描预算不足时聚合成一条说明，避免重复刷屏。文件来源与诊断由界面集中折叠显示，不能把真正的读取失败包装成成功响应的 warnings。多条会话应提供 list 让用户选择；明确指定 ID 时不得退回最新会话，找不到该 ID 就报错，不得读取另一条。
 
@@ -201,7 +201,7 @@ node check-plugin.cjs ./plugin.cjs --project "测试项目目录" --file "完整
 
 ## 模板说明与完成报告
 
-附带 plugin.cjs 是可运行的标准 JSON 示例，读取项目 `agent-session.json` 和 `agent-sessions/*.json`（cwd/nativeSessionId/messages，可选 title），示例恢复使用 `--resume ID`。它不是任何真实 CLI 的适配器；必须按目标 CLI 格式替换读入与恢复逻辑，不能谎称已适配。模板实现 describe/list/history/resume：list 以更新时间和 ID 分页，不按当前关联 ID 过滤；history 按所选 ID 读取，多会话时不会任意取最新一条。示例发现最多检查 1000 文件和合计 64 MiB，不足时返回 warnings；实际 CLI 优先使用原生索引。describe 包含完整元数据，可立即直接导入脚本并检查运行环境。只需启动的适配应交付 agent.json，不要引入多余历史接口。
+附带 plugin.cjs 是可运行的标准 JSON 示例，读取项目 `agent-session.json` 和 `agent-sessions/*.json`（cwd/nativeSessionId/messages，可选 title），示例恢复使用 `--resume ID`。它不是任何真实 CLI 的适配器；必须按目标 CLI 格式替换读入与恢复逻辑，不能谎称已适配。模板实现 describe/list/history/resume：list 以更新时间和 ID 分页，不按当前关联 ID 过滤；history 按所选 ID 读取，多会话时不会任意取最新一条。示例发现最多检查 1000 个候选文件，正文扫描预算为 256 MiB，单个文件最大 128 MiB（含）。超出预算的记录会被跳过并给出 warnings。真实 CLI 优先使用原生索引。describe 包含完整元数据，可立即直接导入脚本并检查运行环境。只需启动的适配应交付 agent.json，不要引入多余历史接口。
 
 报告应包括：最终可导入文件的完整路径、支持的 CLI 版本/能力、自动发现规则、通过的测试、实际测试与模拟测试的边界。给用户的使用步骤限制在“导入配置或脚本 → 设置名称 → 保存”，然后按需创建会话、读取对话；不得要求用户编辑工作台源码或 JSON 参数。
 
