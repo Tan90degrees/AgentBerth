@@ -196,13 +196,14 @@ try {
   const closeNotifications=async()=>{const close=page.getByRole('button',{name:'收起通知中心',exact:true});if(await close.count())await close.click();};
   const clickWiki=async(locator)=>{await closeNotifications();await locator.click();};
   const notificationContains=async(text)=>{await openNotifications(page);return (await page.locator('.notification-panel').innerText()).includes(text);};
-  await frame.locator('body').evaluate(() => {
+  const recordWikiPointerEvents = () => frame.locator('body').evaluate(() => {
     window.__wikiSmokeEvents = [];
     for (const type of ['pointerdown', 'pointerup', 'click']) document.addEventListener(type, event => {
       window.__wikiSmokeEvents.push({ type, action: event.target.closest('[data-action]')?.dataset.action, tab: event.target.closest('[data-tab]')?.dataset.tab, x: event.clientX, y: event.clientY });
       window.__wikiSmokeEvents = window.__wikiSmokeEvents.slice(-12);
     }, true);
   });
+  await recordWikiPointerEvents();
   await until(async () => (await frame.locator('#statusText').innerText()).includes('页'), 'wiki view status');
   await until(async () => (await frame.locator('#pageList').innerText()).includes('向量检索'), 'page list');
   await until(async () => (await frame.locator('#pageView').locator('.card').count()) > 0, 'first page auto-selected');
@@ -340,14 +341,19 @@ try {
 
   await until(async () => (await call('editor_drafts')).some(draft => draft.key === 'page:向量检索'), 'draft persisted outside the iframe');
   await page.getByRole('button', { name: '关闭插件视图' }).click();
+  await page.locator('iframe.extension-view').waitFor({ state: 'detached' });
   await knowledge.click();
+  await recordWikiPointerEvents();
+  // Draft metadata and the initial page load in parallel on a fresh mount.
+  // Wait for the first page to settle before sending a real pointer click.
+  await frame.locator('#pageView [data-action="editPage"]').waitFor();
   const savedDraft = frame.locator('[data-action="restoreEditorDraft"][data-key="page:向量检索"]');
-  await until(async () => await savedDraft.count() > 0, 'draft recovery survives closing the view');
-  await frame.locator('#draftShelf > details > summary').focus();
-  await page.keyboard.press('Enter');
-  await until(async () => await frame.locator('#draftShelf > details').evaluate(node => node.open), 'draft recovery shelf expanded');
-  await savedDraft.click();
-  await until(async () => (await frame.locator('#pageView [data-field="body"]').inputValue()) === md, 'recovered body is complete');
+  await savedDraft.waitFor({ state: 'attached' });
+  await frame.locator('#draftShelf > details > summary').press('Enter');
+  await clickWiki(savedDraft);
+  const restoredBody = frame.locator('#pageView [data-field="body"]');
+  await restoredBody.waitFor();
+  assert.equal(await restoredBody.inputValue(), md, 'the complete saved body is restored in the new iframe');
   await clickWiki(frame.locator('#pageView [data-action="cancelEdit"]'));
   await clickWiki(frame.locator('[data-action="dialogAccept"]'));
   await clickWiki(frame.locator('[data-action="discardEditorDraft"][data-key="page:向量检索"]'));

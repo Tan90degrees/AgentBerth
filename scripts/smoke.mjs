@@ -428,7 +428,8 @@ try {
     const current = tab => tab.and(page.locator('[aria-selected="true"]'));
     await secondTab.waitFor();
     await page.getByLabel('搜索项目和会话', { exact: true }).fill('missing sidebar result');
-    await page.locator('.projects .project-item').waitFor({ state: 'hidden' });
+    await page.getByText('没有匹配的项目或会话', { exact: true }).waitFor();
+    assert.equal(await page.locator('.projects .project-item').count(), 0);
     await mainTab.focus();
     await page.keyboard.press('ArrowRight');
     await current(secondTab).waitFor();
