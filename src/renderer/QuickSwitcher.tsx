@@ -2,12 +2,14 @@ import { Fragment, useEffect, useMemo, useState, type ReactNode } from 'react';
 import type { State } from '../shared/protocol';
 import { agentLabels, statusNames } from './labels';
 import { Dialog } from './Dialog';
+import { isLiveSession } from './session-tabs';
+import { INVESTIGATION_API_VERSION } from '../shared/investigations';
 
 export function matchesQuery(text: string, query: string): boolean {
   const normalized = text.toLocaleLowerCase().replaceAll('\\', '/');
   return query.trim().toLocaleLowerCase().replaceAll('\\', '/').split(/\s+/).every(part => normalized.includes(part));
 }
-export type SwitchTarget = { kind: 'project' | 'session' | 'action'; id: string; label: string; detail: string; projectId?: string; sessionId?: string; action?: 'settings' | 'session' | 'project' | 'shortcuts' };
+export type SwitchTarget = { kind: 'project' | 'session' | 'action'; id: string; label: string; detail: string; projectId?: string; sessionId?: string; action?: 'settings' | 'session' | 'project' | 'shortcuts' | 'investigations' | 'files' | 'git' | 'worktrees' | 'focus' };
 
 const RECENT_KEY = 'berth.quickSwitcher.recent';
 const RECENT_LIMIT = 8;
@@ -74,11 +76,11 @@ function Highlight({ text, query }: { text: string; query: string }) {
 type Candidate = { target: SwitchTarget; score: number; recentRank: number };
 type Result = { target: SwitchTarget; group?: string };
 
-export function QuickSwitcher({ state, canCreate, hasProject, onSelect, onClose, returnFocus }: {
-  state: State; canCreate: boolean; hasProject: boolean; onSelect: (target: SwitchTarget) => void; onClose: () => void; returnFocus: HTMLElement | null;
+export function QuickSwitcher({ state, canCreate, hasProject, canFocus, focusMode, onSelect, onClose, returnFocus }: {
+  state: State; canCreate: boolean; hasProject: boolean; canFocus?: boolean; focusMode?: boolean; onSelect: (target: SwitchTarget) => void; onClose: () => void; returnFocus: HTMLElement | null;
 }) {
   const [query, setQuery] = useState('');
-  const [index, setIndex] = useState(0);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
   const recent = useMemo(loadRecent, []);
   const agentNames = useMemo(() => agentLabels(state.agents), [state.agents]);
   const byProject = useMemo(() => new Map(state.projects.map(project => [project.id, project])), [state.projects]);
@@ -88,9 +90,16 @@ export function QuickSwitcher({ state, canCreate, hasProject, onSelect, onClose,
     { kind: 'action', id: 'shortcuts', label: '键盘快捷键', detail: '查看全部快捷键 · Ctrl+/', action: 'shortcuts' },
     ...(canCreate && hasProject ? [{ kind: 'action' as const, id: 'new-session', label: '新建会话', detail: '在当前项目创建会话 · Ctrl+Shift+N', action: 'session' as const }] : []),
     ...(canCreate ? [{ kind: 'action' as const, id: 'new-project', label: '添加项目目录', detail: '登记一个本机项目 · Ctrl+Shift+O', action: 'project' as const }] : []),
+    ...(state.apiVersion >= INVESTIGATION_API_VERSION ? [{ kind: 'action' as const, id: 'investigations', label: '打开排查任务', detail: '跨仓库任务与验证', action: 'investigations' as const }] : []),
+    ...(hasProject ? [
+      { kind: 'action' as const, id: 'files', label: '打开项目文件', detail: '文件浏览 · Ctrl+Shift+E', action: 'files' as const },
+      { kind: 'action' as const, id: 'git', label: '打开 Git 更改', detail: '源代码管理 · Ctrl+Shift+G', action: 'git' as const },
+      ...(state.apiVersion >= 43 ? [{ kind: 'action' as const, id: 'worktrees', label: '管理工作树', detail: 'Git Worktree', action: 'worktrees' as const }] : []),
+      ...(canFocus ? [{ kind: 'action' as const, id: 'focus', label: focusMode ? '退出专注模式' : '进入专注模式', detail: '临时收起侧栏 · Ctrl+Shift+M', action: 'focus' as const }] : []),
+    ] : []),
     ...state.projects.map(project => ({ kind: 'project' as const, id: 'project:' + project.id, label: project.name, detail: project.path, projectId: project.id })),
     ...state.sessions.map(session => ({ kind: 'session' as const, id: 'session:' + session.id, label: session.title, detail: `${byProject.get(session.projectId)?.name ?? ''} · ${agentNames[session.agent]} · ${statusNames[session.latestRun?.status ?? ''] ?? '待启动'}`, projectId: session.projectId, sessionId: session.id })),
-  ], [state.projects, state.sessions, agentNames, canCreate, hasProject, byProject]);
+  ], [state.projects, state.sessions, agentNames, canCreate, hasProject, byProject, state.apiVersion, canFocus, focusMode]);
 
   const { results, total } = useMemo(() => {
     const candidates: Candidate[] = [];
@@ -99,9 +108,10 @@ export function QuickSwitcher({ state, canCreate, hasProject, onSelect, onClose,
       const haystack = `${target.detail} ${byProject.get(target.projectId ?? '')?.path ?? ''} ${session ? session.command + ' ' + (session.nativeSessionId ?? '') : ''}`;
       const labelScore = scoreMatch(target.label, query);
       const detailScore = scoreMatch(haystack, query);
-      if (labelScore < 0 && detailScore < 0) continue;
+      const combinedScore = labelScore < 0 && detailScore < 0 ? scoreMatch(target.label + ' ' + haystack, query) : -1;
+      if (labelScore < 0 && detailScore < 0 && combinedScore < 0) continue;
       const recentRank = recent.indexOf(target.id);
-      const base = Math.max(labelScore >= 0 ? labelScore * 2 : 0, detailScore >= 0 ? detailScore : 0);
+      const base = Math.max(labelScore >= 0 ? labelScore * 2 : 0, detailScore >= 0 ? detailScore : 0, combinedScore >= 0 ? combinedScore * 0.7 : 0);
       const bonus = (recentRank >= 0 ? (RECENT_LIMIT - recentRank) * 18 : 0) + (target.kind === 'action' ? 14 : target.kind === 'project' ? 6 : 0);
       candidates.push({ target, score: base + bonus, recentRank });
     }
@@ -109,11 +119,20 @@ export function QuickSwitcher({ state, canCreate, hasProject, onSelect, onClose,
     if (query.trim()) {
       return { results: candidates.sort(byRelevance).slice(0, RESULT_LIMIT).map((item): Result => ({ target: item.target })), total: candidates.length };
     }
+    const recentItems = candidates.filter(item => item.recentRank >= 0).sort((a, b) => a.recentRank - b.recentRank).slice(0, 5);
+    const visibleIds = new Set(recentItems.map(item => item.target.id));
+    const available = candidates.filter(item => !visibleIds.has(item.target.id));
+    const running = available.filter(item => {
+      const session = item.target.sessionId && bySession.get(item.target.sessionId);
+      return session && isLiveSession(session);
+    }).sort(byRelevance).slice(0, 8);
+    const runningIds = new Set(running.map(item => item.target.id));
     const groups: [string, Candidate[]][] = [
-      ['最近使用', candidates.filter(item => item.recentRank >= 0).sort((a, b) => a.recentRank - b.recentRank).slice(0, 5)],
-      ['操作', candidates.filter(item => item.target.kind === 'action' && item.recentRank < 0)],
-      ['项目', candidates.filter(item => item.target.kind === 'project' && item.recentRank < 0)],
-      ['会话', candidates.filter(item => item.target.kind === 'session' && item.recentRank < 0)],
+      ['最近使用', recentItems],
+      ['运行中', running],
+      ['操作', available.filter(item => item.target.kind === 'action')],
+      ['项目', available.filter(item => item.target.kind === 'project')],
+      ['会话', available.filter(item => item.target.kind === 'session' && !runningIds.has(item.target.id))],
     ];
     const grouped: Result[] = [];
     for (const [label, items] of groups) {
@@ -125,23 +144,24 @@ export function QuickSwitcher({ state, canCreate, hasProject, onSelect, onClose,
   }, [targets, query, recent, byProject, bySession]);
 
   const groupedView = !query.trim(); // group headings already carry the type, so per-row badges would repeat them
-  const selected = Math.min(index, results.length - 1);
+  const selected = results.length ? Math.max(0, results.findIndex(entry => entry.target.id === selectedId)) : -1;
   useEffect(() => { document.getElementById(`switch-result-${selected}`)?.scrollIntoView({ block: 'nearest' }); }, [selected, query]);
   const select = (target: SwitchTarget) => {
     try { localStorage.setItem(RECENT_KEY, JSON.stringify([target.id, ...recent.filter(id => id !== target.id)].slice(0, RECENT_LIMIT))); } catch { /* storage may be unavailable */ }
     onSelect(target);
   };
   return <Dialog title="快速切换" onClose={onClose} returnFocus={returnFocus}>
-    <input className="switch-search" autoFocus role="combobox" aria-label="搜索项目、会话和操作" aria-expanded="true" aria-autocomplete="list" aria-controls="switch-results" aria-activedescendant={selected >= 0 ? `switch-result-${selected}` : undefined} value={query} onChange={event => { setQuery(event.target.value); setIndex(0); }} placeholder="输入项目、会话名称、目录或 Agent…" onKeyDown={event => {
-      if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.nativeEvent.isComposing && event.key === '/') { event.preventDefault(); select(targets.find(target => target.action === 'shortcuts')!); return; }
-      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') { event.preventDefault(); if (results.length) setIndex(value => (value + (event.key === 'ArrowDown' ? 1 : -1) + results.length) % results.length); }
-      if (event.key === 'Home' || event.key === 'End') { event.preventDefault(); setIndex(event.key === 'Home' ? 0 : Math.max(0, results.length - 1)); }
+    <input className="switch-search" autoFocus role="combobox" aria-label="搜索项目、会话和操作" aria-expanded="true" aria-autocomplete="list" aria-controls="switch-results" aria-activedescendant={selected >= 0 ? `switch-result-${selected}` : undefined} value={query} onChange={event => { setQuery(event.target.value); setSelectedId(null); }} placeholder="输入项目、会话名称、目录或 Agent…" onKeyDown={event => {
+      if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key === '/') { event.preventDefault(); select(targets.find(target => target.action === 'shortcuts')!); return; }
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') { event.preventDefault(); if (results.length) setSelectedId(results[(selected + (event.key === 'ArrowDown' ? 1 : -1) + results.length) % results.length].target.id); }
+      if (event.key === 'Home' || event.key === 'End') { event.preventDefault(); setSelectedId(results[event.key === 'Home' ? 0 : results.length - 1]?.target.id ?? null); }
       if (event.key === 'Enter') { event.preventDefault(); if (results[selected]) select(results[selected].target); }
     }} />
     <div className="switch-results" id="switch-results" role="listbox" aria-label="切换结果">{results.map((entry, offset) => <Fragment key={entry.target.id}>
       {entry.group && <div className="switch-group" role="presentation">{entry.group}</div>}
-      <button type="button" role="option" aria-selected={selected === offset} id={`switch-result-${offset}`} className={`switch-result ${selected === offset ? 'selected' : ''}`} onMouseEnter={() => setIndex(offset)} onClick={() => select(entry.target)} title={entry.target.detail}>{!groupedView && <span className="switch-kind">{entry.target.kind === 'project' ? '项目' : entry.target.kind === 'session' ? '会话' : '操作'}</span>}<span><strong><Highlight text={entry.target.label} query={query} /></strong><small>{entry.target.detail}</small></span></button>
-    </Fragment>)}{!results.length && <div className="switch-empty"><p>没有匹配结果</p>{query && <button type="button" className="text-button" onClick={() => { setQuery(''); setIndex(0); }}>清除搜索</button>}</div>}</div>
+      <button type="button" role="option" tabIndex={-1} aria-selected={selected === offset} id={`switch-result-${offset}`} className={`switch-result ${selected === offset ? 'selected' : ''}`} onMouseEnter={() => setSelectedId(entry.target.id)} onClick={() => select(entry.target)} title={entry.target.detail}>{!groupedView && <span className="switch-kind">{entry.target.kind === 'project' ? '项目' : entry.target.kind === 'session' ? '会话' : '操作'}</span>}<span><strong><Highlight text={entry.target.label} query={query} /></strong><small>{entry.target.detail}</small></span></button>
+    </Fragment>)}{!results.length && <div className="switch-empty"><p>没有匹配结果</p>{query && <button type="button" className="text-button" onClick={() => { setQuery(''); setSelectedId(null); }}>清除搜索</button>}</div>}</div>
     <footer className="switch-help"><span>↑ ↓ 选择 · Home/End 首尾 · Enter 打开 · Esc 关闭</span><span>{total > RESULT_LIMIT ? `显示前 ${RESULT_LIMIT} / ${total} 个结果` : `${total} 个结果`}</span></footer>
   </Dialog>;
 }

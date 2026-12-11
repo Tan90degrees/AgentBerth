@@ -5,11 +5,13 @@ import { readStored, saveStored } from './storage';
 import { isLiveSession } from './session-tabs';
 import type { GitStatus, GitWorktree, Project, Session } from '../shared/protocol';
 import type { Investigation, InvestigationInspection, InvestigationRepo, InvestigationRequest } from '../shared/investigations';
+import { matchesQuery } from './QuickSwitcher';
 import './investigations.css';
 
 type CreateTask = Extract<InvestigationRequest, { action: 'create' }>;
 type Source = CreateTask['repos'][number];
 type RepoRead = { info: InvestigationInspection } | { error: string };
+type TaskLink = Pick<Investigation, 'id' | 'title' | 'archived'>;
 
 const rpc = <T,>(params: InvestigationRequest) => window.berth.rpc<T>('investigations', params);
 const message = (reason: unknown) => String(reason).replace(/^Error invoking remote method '[^']+':\s*/, '').replace(/^Error:\s*/, '');
@@ -182,17 +184,26 @@ function sessionStatus(session: Session) {
   return '已退出';
 }
 
-export function InvestigationWorkbench({ visible, connected, projects, sessions, platform, onSession, onNewSession, onGit, onCopyPath, onError }: {
+export function InvestigationWorkbench({ visible, connected, projects, sessions, platform, target, onSession, onNewSession, onGit, onCopyPath, onError }: {
   visible: boolean; connected: boolean; projects: Project[]; sessions: Session[]; platform: string;
-  onSession: (session: Session) => void;
-  onNewSession: (repo: InvestigationRepo, checkout: InvestigationInspection, title: string, service: boolean) => void;
-  onGit: (repo: InvestigationRepo, checkout: InvestigationInspection) => void;
+  target?: { id: string; archived: boolean; nonce: number };
+  onSession: (session: Session, repo: InvestigationRepo, task: TaskLink) => void;
+  onNewSession: (repo: InvestigationRepo, checkout: InvestigationInspection, task: TaskLink, service: boolean) => void;
+  onGit: (repo: InvestigationRepo, checkout: InvestigationInspection, task: TaskLink) => void;
   onCopyPath: (path: string) => void;
   onError: (message: string) => void;
 }) {
   const [tasks, setTasks] = useState<Investigation[]>();
   const [selectedId, setSelectedId] = useState(() => readStored(selectionKey) ?? '');
   const [archived, setArchived] = useState(false);
+  const [query, setQuery] = useState('');
+  useEffect(() => {
+    if (!target) return;
+    setSelectedId(target.id);
+    saveStored(selectionKey, target.id);
+    setArchived(tasks?.find(item => item.id === target.id)?.archived ?? target.archived);
+    setQuery('');
+  }, [target]);
   const [creating, setCreating] = useState(false);
   const [reads, setReads] = useState<Record<string, RepoRead>>({});
   const [refreshKey, setRefreshKey] = useState(0);
@@ -203,7 +214,9 @@ export function InvestigationWorkbench({ visible, connected, projects, sessions,
   const [listLoading, setListLoading] = useState(false);
   const opener = useRef<HTMLElement | null>(null);
   const listVersion = useRef(0);
-  const items = tasks?.filter(task => task.archived === archived) ?? [];
+  const items = tasks?.filter(task => task.archived === archived && matchesQuery(
+    [task.title, ...task.repos.map(repo => repo.projectName)].join(' '), query
+  )) ?? [];
   const task = items.find(item => item.id === selectedId) ?? items[0];
   const currentView = useRef({ visible, taskId: task?.id });
   currentView.current = { visible, taskId: task?.id };
@@ -299,13 +312,17 @@ export function InvestigationWorkbench({ visible, connected, projects, sessions,
           <button type="button" className="subtle" aria-pressed={!archived} onClick={() => setArchived(false)}>进行中</button>
           <button type="button" className="subtle" aria-pressed={archived} onClick={() => setArchived(true)}>已归档</button>
         </div>
+        <input className="investigation-search" aria-label="搜索排查任务" placeholder="搜索任务、仓库…" value={query}
+          onChange={event => setQuery(event.target.value)} onKeyDown={event => {
+            if (event.key === 'Escape' && !event.nativeEvent.isComposing && query) { event.preventDefault(); setQuery(''); }
+          }}/>
         {items.map(item => {
           const live = item.repos.flatMap(repo => repoSessions(repo, sessions, platform)).filter(isLiveSession).length;
           return <button type="button" className="investigation-select" key={item.id} aria-current={task?.id === item.id ? 'true' : undefined} onClick={() => choose(item.id)}>
             <strong>{item.title}</strong><small>{item.repos.length} 个仓库{live > 0 ? ' · ' + live + ' 个运行中' : ''}</small>
           </button>;
         })}
-        {!items.length && <p role="status">{listLoading ? '正在读取排查任务…' : archived ? '没有已归档的任务' : '没有进行中的任务'}</p>}
+        {!items.length && <p role="status">{listLoading ? '正在读取排查任务…' : query.trim() ? '没有匹配的任务' : archived ? '没有已归档的任务' : '没有进行中的任务'}</p>}
       </aside>
       {task ? <article className="investigation-detail" aria-label={task.title}>
         <header className="investigation-detail-heading">
@@ -332,7 +349,7 @@ export function InvestigationWorkbench({ visible, connected, projects, sessions,
                 <div><h4>{project?.name ?? repo.projectName}</h4>
                   <small>{info ? info.branch ?? '游离 HEAD' : repo.checkout?.branch ?? (!repo.checkout ? (repo.mode === 'new' ? repo.baseRef || '当前 HEAD' : '现有目录') : '游离 HEAD')}{info ? ' · ' + (info.changes ? info.changes + ' 项未提交改动' : '工作区干净') : ''}</small>
                 </div>
-                {repo.checkout && <button type="button" className="subtle" disabled={locked || !project} onClick={() => navigate(repo, info => onGit(repo, info))}>查看改动</button>}
+                {repo.checkout && <button type="button" className="subtle" disabled={locked || !project} onClick={() => navigate(repo, info => onGit(repo, info, task))}>查看改动</button>}
               </header>
               <div className="investigation-path">
                 <code title={repo.checkout?.path ?? repo.projectPath}>{repo.checkout?.path ?? repo.projectPath}</code>
@@ -345,20 +362,20 @@ export function InvestigationWorkbench({ visible, connected, projects, sessions,
                 {pending.includes(key) ? <p role="status">正在准备工作区…</p> : !task.archived && <button type="button" className="subtle" disabled={locked || !project} onClick={() => void prepare(task, [repo])}>{repo.error ? '重试准备工作区' : '准备工作区'}</button>}
               </>}
               {matching.length > 0 && <ul className="investigation-sessions">
-                {matching.map(session => <li key={session.id}><button type="button" disabled={locked} onClick={() => onSession(session)}>
+                {matching.map(session => <li key={session.id}><button type="button" disabled={locked} onClick={() => onSession(session, repo, task)}>
                   <span className={'dot' + (isLiveSession(session) ? ' live' : '')}/><span>{session.title}</span><small>{sessionStatus(session)}</small>
                 </button></li>)}
               </ul>}
               {repo.checkout && !task.archived && <div className="investigation-actions">
-                <button type="button" className="subtle" disabled={locked || !project} onClick={() => navigate(repo, info => onNewSession(repo, info, task.title, false))}>新建 CLI 会话</button>
-                <button type="button" className="subtle" disabled={locked || !project} onClick={() => navigate(repo, info => onNewSession(repo, info, task.title, true))}>运行验证</button>
+                <button type="button" className="subtle" disabled={locked || !project} onClick={() => navigate(repo, info => onNewSession(repo, info, task, false))}>新建 CLI 会话</button>
+                <button type="button" className="subtle" disabled={locked || !project} onClick={() => navigate(repo, info => onNewSession(repo, info, task, true))}>运行验证</button>
               </div>}
             </section>;
           })}
         </div>
         <form className="investigation-notes" onSubmit={event => {
           event.preventDefault();
-          if (!draft || draft.notes === task.notes) return;
+          if (locked || !draft || draft.notes === task.notes || draft.expected !== task.notes) return;
           void run(async () => {
             update(await rpc<Investigation>({ action: 'saveNotes', taskId: task.id, ...draft }));
             setDrafts(previous => {
@@ -367,14 +384,19 @@ export function InvestigationWorkbench({ visible, connected, projects, sessions,
             });
           });
         }}>
-          <label>排查笔记<textarea rows={4} maxLength={4000} disabled={acting} value={draft?.notes ?? task.notes}
+          <label>排查笔记<textarea rows={4} maxLength={4000} readOnly={acting} onKeyDown={event => {
+            if (event.key.toLowerCase() === 's' && (event.ctrlKey || event.metaKey) && !event.nativeEvent.isComposing) {
+              event.preventDefault();
+              event.currentTarget.form?.requestSubmit();
+            }
+          }} value={draft?.notes ?? task.notes}
             onChange={event => { const notes = event.target.value; setDrafts(previous => ({ ...previous, [task.id]: { notes, expected: previous[task.id]?.expected ?? task.notes } })); }}/></label>
           {draft && draft.expected !== task.notes && draft.notes !== task.notes && <div className="investigation-actions">
             <span role="status">已载入其他窗口保存的笔记</span>
             <button type="button" className="text-button" onClick={() => setDrafts(previous => ({ ...previous, [task.id]: { notes: task.notes, expected: task.notes } }))}>使用已保存笔记</button>
             <button type="button" className="text-button" onClick={() => setDrafts(previous => ({ ...previous, [task.id]: { notes: draft.notes, expected: task.notes } }))}>保留我的编辑</button>
           </div>}
-          <button type="submit" className="subtle" disabled={locked || !draft || draft.notes === task.notes || draft.expected !== task.notes}>保存笔记</button>
+          <button type="submit" className="subtle" disabled={locked || !draft || draft.notes === task.notes || draft.expected !== task.notes} title="保存笔记 · Ctrl+S">保存笔记</button>
         </form>
       </article> : <div className="investigation-detail investigation-empty">{archived ? '归档的任务可以重新打开' : '新建任务后，可从这里切换仓库和会话'}</div>}
     </div>

@@ -173,9 +173,6 @@ export function WorktreeManager({
   const data = useWorktrees(project, enabled, visible);
   const [creating, setCreating] = useState(false);
   const [actionError, setActionError] = useState('');
-  useEffect(() => {
-    if (selectedPath && data.worktrees.length && !data.worktrees.some(item => !item.main && item.workingPath === selectedPath)) onSelect(null);
-  }, [selectedPath, data.worktrees, onSelect]);
 
   async function create(branch: string, createBranch: boolean, baseRef?: string) {
     setActionError('');
@@ -210,7 +207,10 @@ export function WorktreeManager({
   return <section className="worktree-manager" aria-label="Git Worktree 管理">
     <div className="worktree-heading">
       <strong>Worktree</strong>
-      <button type="button" className="text-button" aria-label="刷新 Worktree" title="刷新 Worktree" disabled={!enabled || data.loading} onClick={() => void data.refresh()}>↻</button>
+      <div className="worktree-heading-actions">
+        {enabled && data.worktrees.length > 0 && <button type="button" className="subtle worktree-add" disabled={creating} onClick={() => setCreating(true)}>＋ 新建 Worktree</button>}
+        <button type="button" className="icon-button" aria-label="刷新 Worktree" title="刷新 Worktree" disabled={!enabled || data.loading} onClick={() => void data.refresh()}>↻</button>
+      </div>
     </div>
     {!enabled && <p className="form-hint">更新后台后可用</p>}
     {data.loading && !data.worktrees.length && <p className="form-hint">正在读取 Worktree…</p>}
@@ -232,7 +232,6 @@ export function WorktreeManager({
       })}
     </div>}
     {actionError && <p className="form-error" role="alert">{actionError}</p>}
-    {enabled && data.worktrees.length > 0 && <button type="button" className="subtle worktree-add" disabled={creating} onClick={() => setCreating(true)}>＋ 新建 Worktree</button>}
     {creating && <WorktreeCreateDialog status={data.status} worktrees={data.worktrees} error={actionError || data.error} onFetch={data.fetchRemote} disabled={!enabled || data.loading} onCreate={create} onCancel={() => setCreating(false)} onCreated={() => setCreating(false)} />}
   </section>;
 }

@@ -15,3 +15,10 @@ export function handleTabKeyDown(event: KeyboardEvent<HTMLElement>) {
   const next = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 : (current + (event.key === nextKey ? 1 : -1) + tabs.length) % tabs.length;
   tabs[next].focus(); tabs[next].click();
 }
+
+export function nextOpenTab<T extends { id: string }>(tabs: readonly T[], current: string, previous: boolean): T | undefined {
+  if (!tabs.length) return undefined;
+  const index = tabs.findIndex(tab => tab.id === current);
+  return index < 0 ? (previous ? tabs.at(-1) : tabs[0])
+    : tabs[(index + (previous ? -1 : 1) + tabs.length) % tabs.length];
+}

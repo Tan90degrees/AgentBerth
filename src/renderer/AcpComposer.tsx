@@ -195,7 +195,7 @@ export function AcpComposer({session,snapshot,ready,enhanced,richMedia,onError,o
   const selectCommand=(name:string)=>{editText('/'+name+' ');input.current?.focus();};
   const queue=snapshot?.queue??[];
   const pickerKey=(event:KeyboardEvent)=>{
-    if(event.nativeEvent.isComposing)return false;
+    if(event.nativeEvent.isComposing || event.keyCode === 229)return false;
     const count=picker?matches.length:commands.length;
     if(event.key==='Escape'&&picker){
       event.preventDefault();
@@ -251,7 +251,7 @@ export function AcpComposer({session,snapshot,ready,enhanced,richMedia,onError,o
           if(mention){mentionRange.current={start:selectionStart-mention[1].length-1,end:selectionStart};setPicker('mention');setQuery(mention[1]);}
           else if(picker)closePicker();
         }} onKeyDown={event=>{
-          if(!pickerKey(event)&&event.key==='Enter'&&!event.shiftKey&&!event.nativeEvent.isComposing){event.preventDefault();void send();}
+          if(!pickerKey(event)&&event.key==='Enter'&&!event.shiftKey&&!event.nativeEvent.isComposing&&event.keyCode!==229){event.preventDefault();void send();}
         }}/>
       <footer>
         <div className="acp-composer-tools">
