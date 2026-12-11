@@ -16,7 +16,7 @@ export function matchesSession(session: Session, project: Project, query: string
 
 // Preview width in CSS once per frame. The React tree and terminal are kept
 // intact while dragging; persist only when the drag ends.
-export function ResizableSidebar({ children, collapsed = false, side = 'left' }: { children: ReactNode; collapsed?: boolean; side?: 'left' | 'right' }) {
+export function ResizableSidebar({ children, collapsed = false, side = 'left', hidden = false }: { children: ReactNode; collapsed?: boolean; side?: 'left' | 'right'; hidden?: boolean }) {
   const storageKey=side==='right'?'berth.rightSidebarWidth':'berth.sidebarWidth';
   const savedWidth=()=>{const stored=Number(readStored(storageKey));return Number.isFinite(stored)&&stored>0?stored:side==='right'?DEFAULT_SIDEBAR_WIDTH:loadSidebarWidth();};
   const [width, setWidth] = useState(() => clampSidebarWidth(savedWidth(), window.innerWidth));
@@ -40,17 +40,17 @@ export function ResizableSidebar({ children, collapsed = false, side = 'left' }:
     return () => { window.removeEventListener('resize', resized); if (frame.current) cancelAnimationFrame(frame.current); document.body.classList.remove('sidebar-resizing'); };
   }, []);
   useEffect(() => {
-    if (!collapsed) return;
+    if (!collapsed && !hidden) return;
     if (frame.current) cancelAnimationFrame(frame.current);
     frame.current = 0; drag.current = null;
     host.current?.style.setProperty('--sidebar-width', `${width}px`);
     document.body.classList.remove('sidebar-resizing');
-  }, [collapsed]);
+  }, [collapsed, hidden]);
   const finish = (event: PointerEvent) => {
     if (event.pointerId !== drag.current?.id) return;
     drag.current = null; document.body.classList.remove('sidebar-resizing'); commit(preview.current);
   };
-  return <aside ref={host} className={`sidebar${side==='right'?' sidebar-right':''}${collapsed ? ' sidebar-collapsed' : ''}`} style={{ '--sidebar-width': `${width}px` } as CSSProperties}>
+  return <aside ref={host} hidden={hidden} className={`sidebar${side==='right'?' sidebar-right':''}${collapsed ? ' sidebar-collapsed' : ''}`} style={{ '--sidebar-width': `${width}px` } as CSSProperties}>
     {children}
     <div hidden={collapsed} className="sidebar-resizer" role="separator" aria-label={side==='right'?'调整右侧栏宽度':'调整侧栏宽度'} aria-orientation="vertical" tabIndex={0}
       aria-valuemin={216} aria-valuemax={clampSidebarWidth(480, viewport)} aria-valuenow={width}

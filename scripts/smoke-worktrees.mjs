@@ -75,6 +75,96 @@ export async function checkWorktrees(page,{folder,root,project,session,run,packa
   console.log('Worktree smoke: sidebar create, nested dialog/Enter protection, fetch, tracking, session cwd and live-terminal preservation passed');
 }
 
+async function checkInvestigations(page, { folder, root, project, session, run }) {
+  const second = path.join(folder, 'diagnostics');
+  await mkdir(second);
+  await git(second, 'init', '--initial-branch=main');
+  await git(second, 'config', 'user.name', 'Worktree smoke');
+  await git(second, 'config', 'user.email', 'smoke@example.invalid');
+  await writeFile(path.join(second, 'check.txt'), 'checks');
+  await git(second, 'add', '.');
+  await git(second, 'commit', '-m', 'diagnostics fixture');
+  const rpc = (method, params) => page.evaluate(({ method, params }) => window.berth.rpc(method, params), { method, params });
+  async function until(read, description) {
+    const deadline = Date.now() + 20000;
+    while (Date.now() < deadline) {
+      const result = await read();
+      if (result) return result;
+      await new Promise(resolve => setTimeout(resolve, 75));
+    }
+    throw new Error('Timed out waiting for ' + description);
+  }
+  const tools = await rpc('createProject', { name: 'Diagnostics fixture', path: second });
+  const board = () => page.getByRole('region', { name: '排查任务', exact: true });
+  const open = async () => {
+    await page.getByRole('button', { name: '排查任务', exact: true }).click();
+    await board().waitFor();
+  };
+  const detail = () => board().getByRole('article', { name: 'Inspect memory', exact: true });
+  await open();
+  await board().getByRole('button', { name: '＋ 新建排查任务', exact: true }).click();
+  const form = page.getByRole('dialog', { name: '新建排查任务', exact: true });
+  await form.getByLabel('任务名称').fill('Inspect memory');
+  await form.getByLabel('添加仓库').selectOption(project.id);
+  await form.getByLabel('添加仓库').selectOption(tools.id);
+  await form.getByRole('button', { name: '创建排查任务', exact: true }).click();
+  await form.waitFor({ state: 'hidden' });
+  const codeRepo = () => detail().getByRole('region', { name: 'Worktree fixture', exact: true });
+  const toolsRepo = () => detail().getByRole('region', { name: 'Diagnostics fixture', exact: true });
+  await toolsRepo().getByRole('button', { name: '新建 CLI 会话', exact: true }).waitFor({ timeout: 60000 });
+
+  const task = (await rpc('investigations', { action: 'list' })).find(item => item.title === 'Inspect memory');
+  const checkout = task.repos.find(item => item.projectId === project.id).checkout.path;
+  await codeRepo().getByRole('button', { name: '新建 CLI 会话', exact: true }).click();
+  const cli = page.getByRole('dialog', { name: '新建排查会话' });
+  await cli.getByLabel('会话名称').fill('Isolation CLI');
+  await cli.getByRole('button', { name: '创建并启动' }).click();
+  await cli.waitFor({ state: 'hidden' });
+  const terminal = await until(async () => (await rpc('state', {})).sessions.find(
+    item => item.title === 'Isolation CLI' && item.latestRun?.status === 'running'
+  ), 'the task CLI to start');
+  const id = terminal.id;
+  assert.equal(terminal.worktreePath, checkout);
+  await page.waitForFunction(id => document.querySelector('.workbench-header')?.getAttribute('data-session-id') === id, id);
+
+  await open();
+  await codeRepo().getByRole('button', { name: /Isolation CLI.*运行中/ }).click();
+  await page.waitForFunction(id => document.querySelector('.workbench-header')?.getAttribute('data-session-id') === id, id);
+  assert.equal((await rpc('state', {})).sessions.find(item => item.id === id).latestRun.id, terminal.latestRun.id);
+  await writeFile(path.join(checkout, 'base.txt'), 'task modification');
+  await open();
+  await codeRepo().getByRole('button', { name: '查看改动', exact: true }).click();
+  await board().waitFor({ state: 'hidden' });
+  await page.getByRole('button', { name: '查看未暂存差异 base.txt', exact: true }).waitFor();
+  assert.equal(await readFile(path.join(root, 'base.txt'), 'utf8'), 'base');
+
+  await open();
+  await toolsRepo().getByRole('button', { name: '运行验证', exact: true }).click();
+  const validation = page.getByRole('dialog', { name: '运行验证', exact: true });
+  await validation.getByLabel('启动命令').fill('exit 7');
+  await validation.getByRole('button', { name: '创建并启动', exact: true }).click();
+  await validation.waitFor({ state: 'hidden' });
+  await open();
+  await toolsRepo().getByRole('button', { name: /退出码 7/ }).waitFor();
+  await detail().getByLabel('排查笔记').fill('Needs follow-up');
+  await detail().getByRole('button', { name: '保存笔记' }).click();
+  await until(async () => (await rpc('investigations', { action: 'list' })).some(item => item.id === task.id && item.notes === 'Needs follow-up'), 'saved task notes');
+  const confirm = page.waitForEvent('dialog');
+  const archive = detail().getByRole('button', { name: '归档任务', exact: true }).click();
+  const dialog = await confirm;
+  assert.match(dialog.message(), /仍有 1 个运行中的会话/);
+  await dialog.accept();
+  await archive;
+  await detail().waitFor({ state: 'hidden' });
+  await board().getByRole('button', { name: '已归档', exact: true }).click();
+  await detail().getByRole('button', { name: '重新打开任务', exact: true }).waitFor();
+  assert.equal(await readFile(path.join(checkout, 'base.txt'), 'utf8'), 'task modification');
+  const latest = (await rpc('state', {})).sessions.find(item => item.id === session.id).latestRun;
+  assert.equal(latest.id, run.id);
+  assert.equal(latest.status, 'running');
+  console.log('Investigation smoke: two repositories, live CLI reattachment, isolated Git changes, validation result and archive passed');
+}
+
 if(process.argv[1]&&fileURLToPath(import.meta.url)===path.resolve(process.argv[1])){
   const packaged=process.argv.includes('--packaged');
   if(packaged&&process.platform!=='win32')throw new Error('Packaged worktree smoke requires Windows');
@@ -88,6 +178,7 @@ if(process.argv[1]&&fileURLToPath(import.meta.url)===path.resolve(process.argv[1
     daemonPid=JSON.parse(await readFile(path.join(folder,'data','runtime.json'),'utf8')).pid;
     const project=await page.evaluate(root=>window.berth.rpc('createProject',{name:'Worktree fixture',path:root}),root),session=await page.evaluate(projectId=>window.berth.rpc('createSession',{projectId,title:'Original shell',agent:'shell'}),project.id),run=await page.evaluate(sessionId=>window.berth.rpc('start',{sessionId,cols:120,rows:25}),session.id);
     page.on('pageerror',error=>console.error(error));await checkWorktrees(page,{folder,root,project,session,run,packaged});
+    await checkInvestigations(page,{folder,root,project,session,run});
   }catch(error){failure=error;if(app){const page=await app.firstWindow();console.error(await page.locator('body').innerText());await page.screenshot({path:`test-results/${packaged?'packaged-':''}worktree-failure.png`}).catch(()=>{});}console.error('Worktree smoke failure:',error);console.error('Daemon log:',await readFile(path.join(folder,'data','logs','daemon.log'),'utf8').then(text=>text.slice(-6000)).catch(()=>''));throw error;}
   finally{try{await cleanupSmoke(app,daemonPid,folder);}catch(error){if(failure)console.error('Worktree smoke cleanup:',error);else throw error;}}
 }

@@ -1,7 +1,7 @@
 import type { Agent, RemoteConfig, TerminalConfig } from '../shared/protocol';
 
 export type Modal = 'project' | 'editProject' | 'deleteProject' | 'session' | 'editSession' | 'sshSession' | 'editSshSession' | 'deleteSession' | 'stop' | 'link' | 'restart' | 'renameSession' | 'renameProject';
-export type ModalTarget = { projectId: string; sessionId?: string } | null;
+export type ModalTarget = { projectId: string; sessionId?: string; investigation?: { title: string; path: string; service: boolean } } | null;
 
 export type ProjectFormValues = { name: string; folder: string };
 export type SessionFormValues = {

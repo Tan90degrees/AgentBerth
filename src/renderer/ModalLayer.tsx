@@ -41,6 +41,7 @@ export interface ModalLayerProps {
 export function ModalLayer(props: ModalLayerProps) {
   const { request, state, agentNames, features, actionProject, actionSession, actionProjectSessions, session, busy, error, connected, running, returnFocus, perform, onError, onClose } = props;
   const kind = request.kind;
+  const investigation = request.target?.investigation;
   const [values, setValues] = useState(() => modalFormInitial(kind, request.initial));
   const patch = (next: Partial<typeof values>) => setValues(previous => ({ ...previous, ...next }));
   const { name, folder, title, agent, command, terminal, startNow, remote, worktreePath, service, nativeId } = values;
@@ -80,21 +81,22 @@ export function ModalLayer(props: ModalLayerProps) {
 
   if (kind === 'session' || kind === 'editSession') {
     const creating=kind==='session',locked=!creating&&!!actionSession&&active(actionSession);
-    return <Dialog {...common} variant={supportsAcp?'acp':undefined} title={creating?'新建项目会话':'编辑会话'}>
+    return <Dialog {...common} variant={supportsAcp?'acp':undefined} title={investigation ? (investigation.service ? '运行验证' : '新建排查会话') : creating ? '新建项目会话' : '编辑会话'}>
       <form className="acp-session-form" onSubmit={event=>submit(event,()=>props.onSubmitSession(sessionValues()))}>
-        {creating&&supportsAcp&&<div className="acp-mode-choice" role="group" aria-label="会话类型" data-mode={isAcp?'acp':'terminal'}>
+        {creating&&supportsAcp&&!investigation&&<div className="acp-mode-choice" role="group" aria-label="会话类型" data-mode={isAcp?'acp':'terminal'}>
           <button type="button" aria-pressed={!isAcp} onClick={()=>setSessionType('terminal')}><AcpIcon name="terminal"/>终端</button>
           <button type="button" aria-pressed={isAcp} onClick={()=>setSessionType('acp')}><AcpIcon name="chat"/>ACP 对话</button>
         </div>}
         <div className="acp-session-fields">
-          <label>Agent 类型<select aria-label="Agent 类型" disabled={locked} value={agent} onChange={event=>{
+          {!investigation?.service && <label>Agent 类型<select aria-label="Agent 类型" disabled={locked} value={agent} onChange={event=>{
             const value=event.target.value as Agent;
             patch({agent:value,service:value==='shell'?service:false,command:value==='custom'?state.settings.defaultCommand:state.agents?.find(item=>item.id===value)?.command??''});
-          }}>{Object.entries(agentNames).filter(([value])=>!creating||!supportsAcp||isAcp===!!state.agents?.find(item=>item.id===value)?.acp).filter(([value])=>value==='shell'||value!=='custom'&&features.agents&&(value!=='pi'||state.apiVersion>=65)&&(!['codex','claude','opencode','pi'].includes(value)||extensionEnabled(state.extensions,'agent.'+value))).map(([value,label])=><option key={value} value={value}>{label}</option>)}</select></label>
-          {actionProject&&<WorktreePicker project={actionProject} enabled={connected&&state.apiVersion>=43} value={worktreePath} onChange={value=>patch({worktreePath:value})} disabled={locked}/>}
+          }}>{Object.entries(agentNames).filter(([value])=>!creating||(!supportsAcp&&!investigation)||isAcp===!!state.agents?.find(item=>item.id===value)?.acp).filter(([value])=>value==='shell'||(value!=='custom'||!!investigation)&&features.agents&&(value!=='pi'||state.apiVersion>=65)&&(!['codex','claude','opencode','pi'].includes(value)||extensionEnabled(state.extensions,'agent.'+value))).map(([value,label])=><option key={value} value={value}>{label}</option>)}</select></label>}
+          {investigation ? <div className="form-hint"><strong>{investigation.title}</strong><br/><span className="worktree-path" title={investigation.path}>{investigation.path}</span></div>
+            : actionProject&&<WorktreePicker project={actionProject} enabled={connected&&state.apiVersion>=43} value={worktreePath} onChange={value=>patch({worktreePath:value})} disabled={locked}/>}
           <label>会话名称（可选）<input aria-label="会话名称" autoFocus maxLength={100} value={title} onChange={event=>patch({title:event.target.value})} placeholder={`${agentNames[agent]} 会话`}/></label>
           {!isAcp&&<div className="acp-session-terminal" data-acp-motion>
-            {agent==='shell'&&state.apiVersion>=51&&<label>终端模式<select aria-label="终端模式" value={service?'service':'interactive'} disabled={locked} onChange={event=>patch({service:event.target.value==='service'})}><option value="interactive">交互终端</option><option value="service">服务 · 只读输出</option></select></label>}
+            {agent==='shell'&&state.apiVersion>=51&&!investigation&&<label>终端模式<select aria-label="终端模式" value={service?'service':'interactive'} disabled={locked} onChange={event=>patch({service:event.target.value==='service'})}><option value="interactive">交互终端</option><option value="service">服务 · 只读输出</option></select></label>}
             {(isCustomAgent(agent)||agent==='shell'&&service)&&<label>启动命令<input aria-label="启动命令" required maxLength={4096} disabled={locked} value={command} onChange={event=>patch({command:event.target.value})} placeholder={service?'例如 npm run dev':'你的 Agent TUI 启动命令'}/></label>}
             <details className="advanced-options" open={!creating}><summary>会话终端（默认跟随设置）</summary><TerminalFields value={terminal} onError={onError} platform={state.platform} inherit disabled={locked} onChange={value=>patch({terminal:value})}/></details>
           </div>}

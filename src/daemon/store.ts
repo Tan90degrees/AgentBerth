@@ -1,3 +1,4 @@
+import type { Investigation } from '../shared/investigations';
 import { acpMcpServersSchema, type AcpMcpServer } from '../shared/acp-workbench';
 import { sshConnectionSchema, type SshConnectionConfig, type SshConnection } from '../shared/protocol';
 import { release } from 'node:os';
@@ -81,6 +82,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS agents (id TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK (id = 1), value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS restart_plan (id INTEGER PRIMARY KEY CHECK (id = 1), value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS investigations (id TEXT PRIMARY KEY, value TEXT NOT NULL);
     `);
     if(existing&&schemaVersion===6)this.db.exec('ALTER TABLE sessions ADD COLUMN worktreePath TEXT');
     this.db.exec(`CREATE TABLE IF NOT EXISTS remote_actions (
@@ -108,6 +110,21 @@ export class Store {
     for (const table of ['remote_actions', 'remote_requests']) for (const row of this.db.prepare(`SELECT id,value FROM ${table}`).all()) { const a = JSON.parse(String(row.value)); if (a.status === 'running') this.db.prepare(`UPDATE ${table} SET value=? WHERE id=?`).run(JSON.stringify({ ...a, status: 'unknown', endedAt: new Date().toISOString() }), row.id); }
     // A new daemon cannot reattach a PTY owned by a previous process.
     this.db.prepare("UPDATE runs SET status = 'interrupted', endedAt = ?, error = '后台进程曾退出；可重新启动或通过 Agent 原生会话恢复' WHERE status IN ('running', 'stopping')").run(new Date().toISOString());
+  }
+
+  investigations(): Investigation[] {
+    return this.db.prepare('SELECT value FROM investigations ORDER BY rowid DESC').all()
+      .map(row => JSON.parse(String(row.value)) as Investigation);
+  }
+
+  investigation(id: string): Investigation | undefined {
+    const row = this.db.prepare('SELECT value FROM investigations WHERE id = ?').get(id);
+    return row && JSON.parse(String(row.value)) as Investigation;
+  }
+
+  saveInvestigation(task: Investigation): void {
+    this.db.prepare('INSERT INTO investigations (id, value) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET value=excluded.value')
+      .run(task.id, JSON.stringify(task));
   }
 
   sshConnections(): SshConnection[] {
