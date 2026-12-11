@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync, openSync, writeSync, closeSync, truncateSync } from 'node:fs';
 import { realpath } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,7 +11,7 @@ import { Store } from '../src/daemon/store';
 import { AgentPlugins } from '../src/daemon/plugins';
 import { DaemonServer } from '../src/daemon/server';
 import { DaemonConnection } from '../src/main/connection';
-import { agentDefinitionSchema, DEFAULT_SETTINGS, requestSchema, type AgentDefinition, type History, type Project, type Session, type State } from '../src/shared/protocol';
+import { agentDefinitionSchema, DEFAULT_SETTINGS, requestSchema, type AgentDefinition, type History, type NativeHistoryPage, type Project, type Session, type State } from '../src/shared/protocol';
 
 function setup(t: any) {
   const folder = mkdtempSync(path.join(os.tmpdir(), 'berth plugins 中文 '));
@@ -99,6 +99,71 @@ test('plugin import preserves selected path, refresh uses linked identity, and r
   const h = await plugins.history(a, session, folder, file);
   assert.equal(h.path, await realpath(file)); assert.equal(h.messages.length, 16); assert.ok(h.warnings.some(item => item.includes('512 KiB')));
   assert.ok(h.messages.at(-1)!.text.startsWith('19'));
+});
+
+test('the JSON adapter discovers, imports and refreshes a 128 MiB transcript through daemon RPC', { timeout: 60000 }, async t => {
+  const folder = setup(t);
+  const server = new DaemonServer(path.join(folder, 'data'));
+  const c = await DaemonConnection.open(await server.listen(), () => {});
+  t.after(async () => { c.close(); await server.close(); rmSync(folder, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); });
+
+  const project = await c.rpc<Project>('createProject', { name: 'JSON adapter fixture', path: await realpath(folder) });
+  const directory = path.join(folder, 'agent-sessions');
+  mkdirSync(directory);
+  writeFileSync(path.join(folder, 'agent-session.json'), JSON.stringify({
+    cwd: project.path, nativeSessionId: 'small-record', messages: [],
+  }));
+  const oversized = path.join(directory, 'a-oversized.json');
+  writeFileSync(oversized, '');
+  const size = 128 * 1024 * 1024;
+  truncateSync(oversized, size + 1);
+
+  const file = path.join(directory, 'z-对话.json');
+  const prefix = Buffer.from('{"cwd":' + JSON.stringify(project.path) + ',"nativeSessionId":"large-record",');
+  const suffix = Buffer.from('"messages":[{"role":"user","text":"第一条🙂"},{"role":"assistant","text":"文件尾部"}]}');
+  const padding = Buffer.alloc(1024 * 1024, 32);
+  const fd = openSync(file, 'w');
+  try {
+    // Pad before the messages so they are only visible after reading the end of the file.
+    writeSync(fd, prefix);
+    for (let left = size - prefix.length - suffix.length; left > 0; left -= padding.length) writeSync(fd, padding.subarray(0, left));
+    writeSync(fd, suffix);
+  } finally { closeSync(fd); }
+
+  const pluginId = 'fixture.large-transcript';
+  const pluginFolder = path.join(folder, 'adapter');
+  mkdirSync(pluginFolder);
+  writeFileSync(path.join(pluginFolder, 'agentberth.extension.json'), JSON.stringify({
+    apiVersion: 1, id: pluginId, name: 'Transcript fixture', kind: 'agent', version: '1.0.0', entry: 'index.cjs', dependencies: ['agents'],
+  }));
+  writeFileSync(path.join(pluginFolder, 'index.cjs'), `exports.apply = ctx => ctx.berth.agent({
+    id: 'main', definition: { name: 'Transcript fixture', command: 'my-agent', plugin: {
+      executable: require('node:path').join(__dirname, 'history.cjs'), runtime: 'node', args: [], history: true, list: true, resume: true,
+    } },
+  });`);
+  const reader = path.join(pluginFolder, 'history.cjs');
+  const template = readFileSync(path.resolve('examples/plugin-template/plugin.cjs'), 'utf8');
+  writeFileSync(reader, template.replace('MAX_TRANSCRIPT_MIB = 128', 'MAX_TRANSCRIPT_MIB = 16'));
+  await c.rpc('extensions', { request: { action: 'install', path: pluginFolder, development: true } });
+  const agent = (await c.rpc<State>('state')).agents!.find(item => item.name === 'Transcript fixture');
+  assert.ok(agent);
+  const local = await c.rpc<Session>('createSession', { projectId: project.id, title: 'Large transcript', agent: agent.id, command: '' });
+  const query = { sessionId: local.id };
+  await assert.rejects(c.rpc('importHistory', { ...query, path: file }), /at most 16 MiB/);
+  writeFileSync(reader, template);
+  await c.rpc('extensions', { request: { action: 'reload', id: pluginId } });
+  assert.equal((await c.rpc<State>('state')).agents!.find(item => item.name === 'Transcript fixture')?.id, agent.id);
+  const found = await c.rpc<NativeHistoryPage>('discoverNativeHistories', query);
+  assert.deepEqual(found.items.map(item => item.nativeSessionId).sort(), ['large-record', 'small-record']);
+  assert.equal(found.warnings.length, 1, 'The oversized file must be skipped without hiding later entries');
+
+  const imported = await c.rpc<History>('importHistory', { ...query, path: file });
+  assert.equal(imported.path, await realpath(file));
+  assert.equal(imported.nativeSessionId, 'large-record');
+  assert.deepEqual(imported.messages.map(item => item.text), ['第一条🙂', '文件尾部']);
+  assert.deepEqual(await c.rpc<History>('refreshHistory', query), imported);
+  await assert.rejects(c.rpc('importHistory', { ...query, path: oversized }), /at most 128 MiB/);
+  assert.deepEqual(await c.rpc<History>('history', query), imported);
 });
 
 test('resume plugin and template validate IDs and cannot return multiline commands', async t => {

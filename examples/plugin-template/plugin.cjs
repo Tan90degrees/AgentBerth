@@ -4,11 +4,15 @@
 // Adapt the reader and resume syntax to the actual CLI before shipping.
 const fs = require('node:fs/promises');
 const path = require('node:path');
+const MAX_TRANSCRIPT_MIB = 128;
+const MAX_TRANSCRIPT_BYTES = MAX_TRANSCRIPT_MIB * 1024 * 1024;
+const MAX_CATALOG_BYTES = 2 * MAX_TRANSCRIPT_BYTES;
 const validId = value => typeof value === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(value);
 const same = (a,b) => process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
 async function read(file, projectPath) {
   const info = await fs.stat(file);
   if (!info.isFile()) throw new Error('Transcript must be a regular file');
+  if (info.size > MAX_TRANSCRIPT_BYTES) throw new Error('Transcript must be at most ' + MAX_TRANSCRIPT_MIB + ' MiB');
   const data = JSON.parse((await fs.readFile(file,'utf8')).replace(/^\uFEFF/,''));
   if (!validId(data.nativeSessionId) || !Array.isArray(data.messages) || typeof data.cwd !== 'string' || !path.isAbsolute(data.cwd)) throw new Error('Invalid transcript identity or messages');
   if (!same(await fs.realpath(data.cwd),await fs.realpath(projectPath))) throw new Error('Transcript belongs to a different project');
@@ -23,8 +27,9 @@ async function catalog(projectPath) {
   const byId = new Map(); let bytes = 0; let skipped = 0;
   for (const file of files.slice(0,1000)) {
     try {
-      const info = await fs.stat(file); bytes += info.size;
-      if (bytes > 64 * 1024 * 1024) { skipped++; break; }
+      const info = await fs.stat(file);
+      if (!info.isFile() || info.size > MAX_TRANSCRIPT_BYTES || bytes + info.size > MAX_CATALOG_BYTES) { skipped++; continue; }
+      bytes += info.size;
       const data = await read(file,projectPath);
       const title = String(data.title || data.messages.find(message => message.role === 'user')?.text || data.nativeSessionId).slice(0,200);
       const item = { cwd:data.cwd,nativeSessionId:data.nativeSessionId,title,updatedAt:info.mtime.toISOString(),path:file };

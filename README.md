@@ -209,7 +209,7 @@ if ($LASTEXITCODE -eq 0) { npm run dev }
 
 OpenCode 会话在项目目录中执行 `opencode export <sessionID> > session.json`，在工作台点击 **关联 JSON**。读取官方导出结构 `info` 与 `messages[].info/parts`，支持 UTF-8 和 Windows PowerShell 重定向产生的 UTF-16LE 文件。也可以点击 **关联会话 ID**，填写此项目本机已有的原生 ID；这只建立恢复入口，不自动读取对话文本。CLI 用法见 [OpenCode 官方文档](https://opencode.ai/docs/cli/)。
 
-路径受 Agent 配置和版本影响，可以通过文件选择器手动指定。只接受当前项目目录的记录，不会改写原始文件。当前文本视图不展示工具调用、图片、推理过程和分支结构；只读最近最多 1000 条消息、512 KiB 文本。文件最大 16 MiB；压缩 `.jsonl.zst` 和超过限制的文件暂不支持。
+路径受 Agent 配置和版本影响，可以通过文件选择器手动指定。只接受当前项目目录的记录，不会改写原始文件。当前文本视图不展示工具调用、图片、推理过程和分支结构；只读最近最多 1000 条消息、512 KiB 文本。内置读取器按记录读取。示例 JSON 适配器支持最大 128 MiB 的单个对话文件，其他适配器的限制取决于其实现。请先解压压缩的 `.jsonl.zst` 文件。
 
 记录关联后，可点击 **刷新记录** 重新读取文件（OpenCode 导出快照更新后需要再次导出）。终端已结束时右键会话选择 **恢复原生会话**，分别调用 `codex resume <id>`、`claude --resume <id>` 或 `opencode --session <id>`。这是新进程加载原生历史；后台仍存活时的“接回终端”连接原有进程。手动关联 ID 会覆盖已有导入关联，需要时可重新导入文本。
 
