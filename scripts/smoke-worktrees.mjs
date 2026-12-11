@@ -20,7 +20,7 @@ export async function checkWorktrees(page,{folder,root,project,session,run,packa
   await git(publisher,'add','.');await git(publisher,'commit','-m','remote fixture');await git(publisher,'push','-u','origin','feature/remote-worktree');
   const ids=await page.evaluate(()=>window.berth.rpc('state').then(s=>s.sessions.map(s=>s.id)));
   const beforeHead=await git(root,'rev-parse','HEAD');
-  await openRightSidebar(page,'Git');
+  await openRightSidebar(page,'Worktree');
   const manager=page.locator('.worktree-manager');await manager.getByText('主工作区',{exact:true}).waitFor();
   await manager.getByRole('button',{name:'＋ 新建 Worktree',exact:true}).click();
   const create=()=>page.getByRole('dialog',{name:'创建 Worktree',exact:true});
@@ -138,7 +138,14 @@ async function checkInvestigations(page, { folder, root, project, session, run }
   await page.getByRole('button', { name: '查看未暂存差异 base.txt', exact: true }).waitFor();
   assert.equal(await readFile(path.join(root, 'base.txt'), 'utf8'), 'base');
 
-  await open();
+  await page.getByRole('button', { name: '返回排查任务', exact: true }).click();
+  await detail().waitFor();
+  const taskSearch = board().getByRole('textbox', { name: '搜索排查任务', exact: true });
+  await taskSearch.fill('unmatched query');
+  await board().getByText('没有匹配的任务', { exact: true }).waitFor();
+  await taskSearch.fill('Diagnostics');
+  await detail().waitFor();
+  assert.equal(await board().evaluate(node => node.scrollWidth <= node.clientWidth + 1), true, 'Long worktree paths must fit the task board');
   await toolsRepo().getByRole('button', { name: '运行验证', exact: true }).click();
   const validation = page.getByRole('dialog', { name: '运行验证', exact: true });
   await validation.getByLabel('启动命令').fill('exit 7');
@@ -147,7 +154,7 @@ async function checkInvestigations(page, { folder, root, project, session, run }
   await open();
   await toolsRepo().getByRole('button', { name: /退出码 7/ }).waitFor();
   await detail().getByLabel('排查笔记').fill('Needs follow-up');
-  await detail().getByRole('button', { name: '保存笔记' }).click();
+  await detail().getByLabel('排查笔记').press('Control+s');
   await until(async () => (await rpc('investigations', { action: 'list' })).some(item => item.id === task.id && item.notes === 'Needs follow-up'), 'saved task notes');
   const confirm = page.waitForEvent('dialog');
   const archive = detail().getByRole('button', { name: '归档任务', exact: true }).click();

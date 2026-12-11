@@ -9,7 +9,7 @@ export function sessionTabId(id: string) {
   return 'open-session-tab-' + id;
 }
 
-export function SessionTabs({ opened, background, projects, activeId, unread, onOpen, onClose, onEmptyFocus }: {
+export function SessionTabs({ opened, background, projects, activeId, unread, onOpen, onClose, onNew, newDisabled, onEmptyFocus }: {
   opened: Session[];
   background: Session[];
   projects: ReadonlyMap<string, Project>;
@@ -17,9 +17,12 @@ export function SessionTabs({ opened, background, projects, activeId, unread, on
   unread: ReadonlySet<string>;
   onOpen: (session: Session) => void;
   onClose: (session: Session, adjacent?: Session) => void;
+  onNew?: () => void;
+  newDisabled?: boolean;
   onEmptyFocus: () => void;
 }) {
   const picker = useRef<HTMLSelectElement>(null);
+  const add = useRef<HTMLButtonElement>(null);
   const focusAfterClose = useRef<{ id?: string } | null>(null);
   const latestOpenedId = opened.at(-1)?.id;
   useLayoutEffect(() => {
@@ -29,6 +32,7 @@ export function SessionTabs({ opened, background, projects, activeId, unread, on
       const neighbor = requested.id ? document.getElementById(sessionTabId(requested.id)) : null;
       if (neighbor) neighbor.focus();
       else if (picker.current) picker.current.focus();
+      else if (add.current && !add.current.disabled) add.current.focus();
       else onEmptyFocus();
       return;
     }
@@ -40,13 +44,13 @@ export function SessionTabs({ opened, background, projects, activeId, unread, on
     focusAfterClose.current = { id: adjacent?.id };
     onClose(session, adjacent);
   }
-  if (!opened.length && !background.length) return null;
+  if (!opened.length && !background.length && !onNew) return null;
 
   const projectName = (session: Session) => projects.get(session.projectId)?.name ?? '';
   const status = (session: Session) => statusNames[session.latestRun?.status ?? ''] ?? '待启动';
   const option = (session: Session) => <option key={session.id} value={session.id}>{session.title} · {projectName(session)} · {status(session)}{unread.has(session.id) ? ' · 新输出' : ''}</option>;
   return <nav className="session-tabbar" aria-label="会话标签栏">
-    <div className="session-tabstrip" role="tablist" aria-label="已打开会话" onKeyDown={handleTabKeyDown}>
+    {opened.length > 0 ? <div className="session-tabstrip" role="tablist" aria-label="已打开会话" onKeyDown={handleTabKeyDown}>
       {opened.map((session, index) => {
         const current = activeId === session.id;
         const name = session.title + ' · ' + projectName(session);
@@ -70,8 +74,12 @@ export function SessionTabs({ opened, background, projects, activeId, unread, on
             title={closeLabel} onClick={() => close(session, index)}>×</button>
         </div>;
       })}
-    </div>
-    <select className="session-tab-picker" ref={picker} aria-label="所有打开或在后台运行的会话" value=""
+    </div> : <div className="session-tab-spacer" />}
+    {onNew && <button ref={add} type="button" className="session-tab-new icon-button" aria-label="在当前项目新建会话"
+      title="新建会话 · Ctrl+Shift+N" aria-keyshortcuts="Control+Shift+N" disabled={newDisabled} onClick={onNew}>
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg>
+    </button>}
+    {(opened.length > 0 || background.length > 0) && <select className="session-tab-picker" ref={picker} aria-label="所有打开或在后台运行的会话" value=""
       onChange={event => {
         const session = [...opened, ...background].find(item => item.id === event.target.value);
         if (session) onOpen(session);
@@ -79,6 +87,6 @@ export function SessionTabs({ opened, background, projects, activeId, unread, on
       <option value="" disabled>{background.length ? '后台运行 ' + background.length : '全部标签 ' + opened.length}</option>
       {!!opened.length && <optgroup label="已打开">{opened.map(option)}</optgroup>}
       {!!background.length && <optgroup label="后台运行">{background.map(option)}</optgroup>}
-    </select>
+    </select>}
   </nav>;
 }

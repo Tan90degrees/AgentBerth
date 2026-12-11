@@ -42,17 +42,19 @@ import { getWorkspaceState, publishWorkspaceState, useStableCallback, useWorkspa
 
 import { matchesSession, ProjectTree, ResizableSidebar } from './WorkspaceSidebar';
 import { ActivityBar } from './ActivityBar';
-import { INVESTIGATION_API_VERSION, type InvestigationInspection, type InvestigationRepo } from '../shared/investigations';
-import { handleTabKeyDown } from './tab-navigation';
+import { INVESTIGATION_API_VERSION, type Investigation, type InvestigationInspection, type InvestigationRepo } from '../shared/investigations';
+import { handleTabKeyDown, nextOpenTab } from './tab-navigation';
 import { SessionTabs, sessionTabId } from './SessionTabs';
 import { dismissSessionTab, isLiveSession as active, isTabDismissed, loadSessionTabs, openSessionTab, reconcileSessionTabs, sessionTabsKey } from './session-tabs';
+
+type RightSidebarView = 'files' | 'git' | 'worktrees';
 
 const InvestigationWorkbench = lazy(() => import('./InvestigationWorkbench').then(module => ({ default: module.InvestigationWorkbench })));
 const FileBrowser = lazy(() => import('./FileBrowser'));
 const GitDiffPreview = lazy(() => import('./GitDiffPreview'));
 const TaskArtifactPreview = lazy(() => import('./TaskArtifactPreview'));
-function Icon({ kind }: { kind: 'folder' | 'terminal' | 'plus' | 'arrow' | 'history' | 'settings' | 'git' | 'plugins' }) {
-  const paths = { plugins: 'M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z', git: 'M6 8v8m0-4c9 0 12-2 12-5M6 4a2 2 0 1 0 0 .1M6 18a2 2 0 1 0 0 .1M18 3a2 2 0 1 0 0 .1', folder: 'M3 7V5h6l2 2h10v12H3V7Z', terminal: 'm5 7 4 4-4 4m7 0h6', plus: 'M12 5v14M5 12h14', arrow: 'M5 12h14m-5-5 5 5-5 5', history: 'M3 11a9 9 0 1 1 2 7M3 4v7h7m2-4v6l4 2', settings: 'M4 6h16M4 12h16M4 18h16M8 3v6m8 0v6m-6 0v6' };
+function Icon({ kind }: { kind: 'folder' | 'terminal' | 'plus' | 'arrow' | 'history' | 'settings' | 'git' | 'plugins' | 'focus' | 'worktree' }) {
+  const paths = { focus: 'M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5', worktree: 'M4 5h6v5H4zM14 14h6v5h-6zM7 10v6h7', plugins: 'M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z', git: 'M6 8v8m0-4c9 0 12-2 12-5M6 4a2 2 0 1 0 0 .1M6 18a2 2 0 1 0 0 .1M18 3a2 2 0 1 0 0 .1', folder: 'M3 7V5h6l2 2h10v12H3V7Z', terminal: 'm5 7 4 4-4 4m7 0h6', plus: 'M12 5v14M5 12h14', arrow: 'M5 12h14m-5-5 5 5-5 5', history: 'M3 11a9 9 0 1 1 2 7M3 4v7h7m2-4v6l4 2', settings: 'M4 6h16M4 12h16M4 18h16M8 3v6m8 0v6m-6 0v6' };
   return <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={paths[kind]} /></svg>;
 }
 export function App({sshWindow=false}: {sshWindow?: boolean}) {
@@ -78,8 +80,9 @@ export function App({sshWindow=false}: {sshWindow?: boolean}) {
     const saved=readStored('berth.rightSidebarCollapsed');if(saved!==null)return saved!=='false';
     const legacy=readStored('berth.sidebarView');return !(legacy==='files'||legacy==='git'||readStored('berth.filesOpen')==='true');
   });
-  const [rightSidebarView,setRightSidebarView]=useState<'files'|'git'>(()=>{
-    const saved=readStored('berth.rightSidebarView');if(saved==='git'||saved==='files')return saved;
+  const [focusMode, setFocusMode] = useState(false);
+  const [rightSidebarView,setRightSidebarView]=useState<RightSidebarView>(()=>{
+    const saved=readStored('berth.rightSidebarView');if(saved==='git'||saved==='files'||saved==='worktrees')return saved;
     return readStored('berth.sidebarView')==='git'?'git':'files';
   });
   useEffect(()=>{if(!sshWindow)saveStored('berth.rightSidebarCollapsed',String(rightSidebarCollapsed));},[rightSidebarCollapsed,sshWindow]);
@@ -94,11 +97,24 @@ export function App({sshWindow=false}: {sshWindow?: boolean}) {
   const [gitPreview, setGitPreview] = useState<GitDiffRequest | null>(null);
   const openPreview = useCallback(() => { setExtensionView(null);setPage('workspace');setGitPreview(null);setTab('preview'); }, []);
   const openDiff = useCallback((path: string, staged: boolean, projectPath = false) => { setExtensionView(null);setPage('workspace');setFilesActivated(true);setTab('preview');setGitPreview({ projectId, worktreePath: selectedWorktreePath, path, staged, projectPath }); }, [projectId, selectedWorktreePath]);
-  const openGit = (value: Project) => { setExtensionView(null);setRightSidebarView('git');setRightSidebarCollapsed(false);if (value.id !== projectId) setSelectedWorktreePath(null);setProjectId(value.id);setPage('workspace'); };
-  useEffect(() => { setGitPreview(null); }, [projectId]);
-  const openPath = useCallback((query: string) => { setExtensionView(null);setRightSidebarView('files');setRightSidebarCollapsed(false);setPage('workspace');setFilesActivated(true);setFileTarget({ projectId, query, nonce: ++fileTargetSequence.current }); }, [projectId]);
+  function openRightSidebar(view: RightSidebarView, target = projectId) {
+    setFocusMode(false);
+    setExtensionView(null);
+    setRightSidebarView(view);
+    setRightSidebarCollapsed(false);
+    if (target !== projectId) setSelectedWorktreePath(null);
+    setProjectId(target);
+    setPage('workspace');
+    if (view === 'files') setFilesActivated(true);
+  }
+  const openGit = (value: Project) => openRightSidebar('git', value.id);
+  useEffect(() => { setGitPreview(null); }, [projectId, selectedWorktreePath]);
+  const openPath = useCallback((query: string) => { setFocusMode(false);setExtensionView(null);setRightSidebarView('files');setRightSidebarCollapsed(false);setPage('workspace');setFilesActivated(true);setFileTarget({ projectId, query, nonce: ++fileTargetSequence.current }); }, [projectId]);
   const [page, setPage] = useState<'workspace' | 'settings' | 'plugins' | 'investigations'>('workspace');
   const [investigationsOpened, setInvestigationsOpened] = useState(false);
+  const investigationLinks = useRef(new Map<string, Pick<Investigation, 'id' | 'title' | 'archived'>>());
+  const [investigationTarget, setInvestigationTarget] = useState<{ id: string; archived: boolean; nonce: number }>();
+  const investigationSequence = useRef(0);
   const [pluginTab,setPluginTab] = useState<PluginCenterTab>(()=>readStored('berth.pluginTab')==='agents'?'agents':'installed');
   const [requestedPlugin,setRequestedPlugin]=useState<string|null>(null);
   // In-page plugin config: opened from an extension view's 设置 button. Plugins
@@ -112,7 +128,15 @@ export function App({sshWindow=false}: {sshWindow?: boolean}) {
   const [loading, setLoading] = useState(true);
   const [hasLoadedState, setHasLoadedState] = useState(false);
   const [connectionEpoch, setConnectionEpoch] = useState(0);
+  useEffect(() => {
+    if (hasLoadedState && state.apiVersion < 43 && rightSidebarView === 'worktrees') setRightSidebarView('git');
+  }, [hasLoadedState, state.apiVersion, rightSidebarView]);
   const [search, setSearch] = useState('');
+  const sessionSearch = useRef<HTMLInputElement>(null);
+  const [focusSearch, setFocusSearch] = useState(false);
+  useEffect(() => {
+    if (focusSearch && sessionSearch.current) { sessionSearch.current.focus(); sessionSearch.current.select(); setFocusSearch(false); }
+  }, [focusSearch, sidebarCollapsed, focusMode, loading]);
   const [filter, setFilter] = useState('all');
   const [collapsed, setCollapsed] = useState(loadCollapsedProjects);
   const [searchCollapsed,setSearchCollapsed]=useState<string[]|null>(null);
@@ -120,6 +144,8 @@ export function App({sshWindow=false}: {sshWindow?: boolean}) {
   const treeSearching=!!deferredSearch.trim()||filter!=='all';
   useEffect(()=>setSearchCollapsed(null),[deferredSearch,filter]);
   const [tab, setTab] = useState<'terminal' | 'history' | 'runs' | 'preview'>('terminal');
+  const focusSessionTab = useRef(false);
+  const sessionViews = useRef(new Map<string, 'terminal' | 'history' | 'runs'>());
   const [terminalVisible, setTerminalVisible] = useState(true);
   const [forceTerminalFocus,setForceTerminalFocus]=useState(false);
   const [modalRequest, setModalRequest] = useState<ModalRequest | null>(null);
@@ -208,7 +234,22 @@ export function App({sshWindow=false}: {sshWindow?: boolean}) {
   const projectSessions = useMemo(() => state.sessions.filter(item => item.projectId === projectId && !item.remote&&!item.owner), [state.sessions, projectId]);
   const session = projectSessions.find(item => item.id === sessionId);
   const hasSessionView = page === 'workspace' && !extensionView;
+  const focusedWorkspace = hasSessionView && focusMode;
+  const investigationLink = hasSessionView && project
+    ? investigationLinks.current.get(JSON.stringify([project.id, selectedWorktreePath ?? project.path]))
+    : undefined;
+  useEffect(() => {
+    if (hasSessionView && session && tab !== 'preview') sessionViews.current.set(session.id, tab);
+  }, [hasSessionView, session?.id, tab]);
+  useEffect(() => {
+    for (const id of sessionViews.current.keys()) if (!tabSessions.has(id)) sessionViews.current.delete(id);
+  }, [tabSessions]);
   const activeTabId = hasSessionView && openedTabs.some(item => item.id === sessionId) ? sessionId : undefined;
+  useEffect(() => {
+    if (!activeTabId || !focusSessionTab.current) return;
+    focusSessionTab.current = false;
+    document.getElementById(sessionTabId(activeTabId))?.focus();
+  }, [activeTabId]);
   useEffect(() => {
     if (!sshWindow && hasLoadedState && !loading) setSessionTabs(previous => reconcileSessionTabs(previous, tabSessions));
   }, [tabSessions, hasLoadedState, loading, sshWindow]);
@@ -224,9 +265,10 @@ export function App({sshWindow=false}: {sshWindow?: boolean}) {
   useEffect(() => { if (session) setSelectedWorktreePath(session.worktreePath ?? null); }, [session?.id, session?.worktreePath]);
   const viewedTerminals = useMemo(() => page === 'workspace' ? [
     ...(!sshWindow && !extensionView && project && session && tab === 'terminal' && terminalVisible && connected ? [session.id] : []),
-    ...(sshOpen && (!sshWindowState.detached||sshWindow) && connected ? [sshSessionId] : []),
-  ] : [], [page, extensionView, project?.id, session?.id, session?.latestRun?.status, tab, terminalVisible, connected, sshOpen, sshSessionId, sshWindowState.detached]);
+    ...(sshOpen && !focusedWorkspace && (!sshWindowState.detached||sshWindow) && connected ? [sshSessionId] : []),
+  ] : [], [page, extensionView, project?.id, session?.id, session?.latestRun?.status, tab, terminalVisible, connected, sshOpen, sshSessionId, sshWindowState.detached, focusedWorkspace]);
   const unread = useTerminalActivity(state.sessions, viewedTerminals);
+  const sidebarRunning = useMemo(() => sidebarSessions.filter(active).length, [sidebarSessions]);
   const localUnread = sidebarSessions.some(value => unread.has(value.id));
   const sshUnread = state.sessions.some(value => value.remote && unread.has(value.id));
   const actionProject = state.projects.find(item => item.id === (modalTarget?.projectId ?? projectId));
@@ -300,7 +342,18 @@ export function App({sshWindow=false}: {sshWindow?: boolean}) {
   useEffect(()=>{if(!sshWindow&&!loading)setSidebarOrder(previous=>reconcileSidebarOrder(previous,state.projects.filter(project=>!project.remoteWorkspace).map(project=>project.id),state.sessions.filter(session=>!session.remote&&!session.owner)));},[state.projects,state.sessions,loading,sshWindow]);
   useEffect(()=>{if(!sshWindow&&!loading)saveStored('berth.sidebarOrder',JSON.stringify(sidebarOrder));},[sidebarOrder,loading,sshWindow]);
   const expandProject = useCallback((id: string) => {setCollapsed(previous => previous.includes(id) ? previous.filter(item => item !== id) : previous);setSearchCollapsed(previous=>previous?.filter(item=>item!==id)??null);}, []);
-  const selectProject = useCallback((id: string) => { emptySessionProject.current = null; setExtensionView(null); setProjectId(id); setSelectedWorktreePath(null); setSearch(''); setFilter('all'); setPage('workspace'); setError(''); }, []);
+  const selectProject = useCallback((id: string, keepFilter = false) => {
+    emptySessionProject.current = null;
+    setExtensionView(null);
+    setProjectId(id);
+    if (id !== projectId) setSelectedWorktreePath(null);
+    if (!keepFilter) { setSearch(''); setFilter('all'); }
+    setPage('workspace');
+    setError('');
+  }, [projectId]);
+  const selectTreeProject = useStableCallback((id: string) => {
+    if (id !== projectId || !hasSessionView) selectProject(id, true);
+  });
   const selectSession = useCallback((projectId: string, sessionId: string, withinFeature=false) => {
     const target = getWorkspaceState().sessions.find(item => item.id === sessionId);
     if (target?.owner) {
@@ -324,7 +377,11 @@ export function App({sshWindow=false}: {sshWindow?: boolean}) {
     setError('');
     expandProject(projectId);
   }, [expandProject]);
-  const openWorkspaceSessionTab = (item: Session) => selectSession(item.projectId, item.id);
+  const openWorkspaceSessionTab = (item: Session) => {
+    if (hasSessionView && sessionId === item.id) return;
+    selectSession(item.projectId, item.id);
+    setTab(sessionViews.current.get(item.id) ?? 'terminal');
+  };
   const closeWorkspaceSessionTab = (item: Session, adjacent?: Session) => {
     setSessionTabs(previous => dismissSessionTab(previous, item));
     if (sessionId !== item.id) return;
@@ -417,7 +474,9 @@ export function App({sshWindow=false}: {sshWindow?: boolean}) {
   }
   function newSession(id = projectId, selectedPath: string | null = id === projectId ? selectedWorktreePath : null) { const selected=state.settings.defaultAgent;const fallback=selected==='custom'||['codex','claude','opencode','pi'].includes(selected)&&!extensionEnabled(state.extensions,'agent.'+selected)||selected.startsWith('agent:')&&!state.agents?.some(item=>item.id===selected&&(item.acp||item.sourceId?.startsWith('ext.')));sessionForm({ title: '', agent: fallback?'shell':selected, command: state.settings.defaultAgent === 'custom' ? state.settings.defaultCommand : state.agents?.find(item => item.id === state.settings.defaultAgent)?.command ?? '', terminal: null, startNow: true, worktreePath: selectedPath }, false, { projectId: id }); }
   const openAcpSetup=()=>{setRequestedPlugin(null);setPluginTab('agents');setPage('plugins');};
-  function newInvestigationSession(repo: InvestigationRepo, checkout: InvestigationInspection, taskTitle: string, service: boolean) {
+  function newInvestigationSession(repo: InvestigationRepo, checkout: InvestigationInspection, task: Pick<Investigation, 'id' | 'title' | 'archived'>, service: boolean) {
+    investigationLinks.current.set(JSON.stringify([repo.projectId, checkout.path]), task);
+    const taskTitle = task.title;
     const title = (taskTitle + (service ? ' · 验证' : '')).slice(0, 92);
     const names = state.sessions.filter(item => item.projectId === repo.projectId).map(item => item.title);
     sessionForm({
@@ -425,15 +484,15 @@ export function App({sshWindow=false}: {sshWindow?: boolean}) {
       startNow: true, worktreePath: checkout.path, service,
     }, false, { projectId: repo.projectId, investigation: { title: taskTitle, path: checkout.path, service } });
   }
-  function openInvestigationGit(repo: InvestigationRepo, checkout: InvestigationInspection) {
+  function openInvestigationGit(repo: InvestigationRepo, checkout: InvestigationInspection, task: Pick<Investigation, 'id' | 'title' | 'archived'>) {
     const target = workspaceProjects.find(project => project.id === repo.projectId);
     if (!target) return;
+    investigationLinks.current.set(JSON.stringify([repo.projectId, checkout.path]), task);
     selectProject(target.id);
     emptySessionProject.current = target.id;
     setSessionId('');
+    openRightSidebar('git', target.id);
     setSelectedWorktreePath(checkout.path === target.path ? null : checkout.path);
-    setRightSidebarView('git');
-    setRightSidebarCollapsed(false);
   }
   function newAcpSession(id=projectId){
     const agent=acpAgents.find(item=>item.id===state.settings.defaultAgent)??acpAgents[0];
@@ -446,9 +505,32 @@ export function App({sshWindow=false}: {sshWindow?: boolean}) {
   function openLink() { openModal('link', null, { value: session?.nativeSessionId ?? '' }); }
   function openQuick() { opener.current = document.activeElement as HTMLElement | null; setQuickOpen(true); }
   function openShortcuts() { if (!quickOpen) opener.current = document.activeElement as HTMLElement | null; setQuickOpen(false); setShortcutsOpen(true); }
+  function openInvestigations() {
+    setExtensionView(null);
+    setInvestigationsOpened(true);
+    setPage('investigations');
+  }
+  function openSessionSearch() {
+    setFocusMode(false);
+    setSidebarCollapsed(false);
+    setFocusSearch(true);
+  }
   function chooseTarget(target: SwitchTarget) {
     setQuickOpen(false);
-    if (target.kind === 'action') { if (target.action === 'settings') { setPage('settings'); setError(''); } else if (target.action === 'project') newProject(); else if (target.action === 'shortcuts') openShortcuts(); else newSession(); return; }
+    if (target.kind === 'action') {
+      switch (target.action) {
+        case 'settings': setPage('settings'); setError(''); break;
+        case 'project': newProject(); break;
+        case 'shortcuts': openShortcuts(); break;
+        case 'investigations': openInvestigations(); break;
+        case 'files': openRightSidebar('files'); break;
+        case 'git': openRightSidebar('git'); break;
+        case 'worktrees': openRightSidebar('worktrees'); break;
+        case 'focus': setFocusMode(value => !value); break;
+        default: newSession();
+      }
+      return;
+    }
     if(target.sessionId)selectSession(target.projectId!,target.sessionId);else selectProject(target.projectId!);setTab('terminal');
   }
   async function copyText(text: string, label: string) { try { await window.berth.copyText(text); notify(label + '已复制'); } catch (reason) { setError(String(reason)); } }
@@ -458,26 +540,45 @@ export function App({sshWindow=false}: {sshWindow?: boolean}) {
     if (!visible.length) { notify('当前筛选下没有可切换的会话'); return; }
     const index = visible.findIndex(item => item.id === sessionId);
     const next = visible[index < 0 ? previous ? visible.length - 1 : 0 : (index + (previous ? -1 : 1) + visible.length) % visible.length];
+    focusSession(next);
+  }
+  function focusSession(next: Session, remembered = false) {
     if (next.id !== sessionId) (document.activeElement as HTMLElement | null)?.blur();
     // The Git panel now lives beside the terminal. Keep the focus request alive
     // until xterm has attached and actually focused the newly selected PTY.
     const agent=state.agents?.find(item=>item.id===next.agent);
-    setForceTerminalFocus(connected&&next.latestRun?.status==='running'&&!next.service&&!agent?.acp);
-    selectSession(project.id,next.id);setTerminalVisible(true);
+    const view = remembered ? sessionViews.current.get(next.id) : undefined;
+    const terminalFocus = (!view || view==='terminal')&&connected&&next.latestRun?.status==='running'&&!next.service&&!agent?.acp;
+    setForceTerminalFocus(terminalFocus);
+    focusSessionTab.current = remembered && !terminalFocus && next.id !== sessionId;
+    selectSession(next.projectId,next.id);
+    if (view) setTab(view);
+    setTerminalVisible(true);
   }
-  const shortcuts = useRef({ modal, busy, quickOpen, manageDisabled, project, page, features, newProject, newSession, openQuick, openShortcuts, cycleSession });
-  shortcuts.current = { modal, busy, quickOpen, manageDisabled, project, page, features, newProject, newSession, openQuick, openShortcuts, cycleSession };
+  function cycleOpenTabs(previous: boolean) {
+    const next = nextOpenTab(openedTabs, sessionId, previous);
+    if (!next || next.id === sessionId) return false;
+    focusSession(next, true);
+    return true;
+  }
+  const shortcutActions = { modal, busy, quickOpen, manageDisabled, project, page, features, hasSessionView, newProject, newSession,
+    openQuick, openShortcuts, cycleSession, cycleOpenTabs, openRightSidebar, openSessionSearch };
+  const shortcuts = useRef(shortcutActions);
+  shortcuts.current = shortcutActions;
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
       if(sshWindow)return;
       const current = shortcuts.current;
       if (event.isComposing || event.getModifierState('AltGraph') || current.modal || document.querySelector('[role="dialog"], [role="menu"]') || current.busy || !(event.ctrlKey || event.metaKey)) return;
       const value = event.key.toLowerCase();
-      if(value==='b'&&!event.shiftKey&&!event.altKey){if((event.target as HTMLElement)?.closest?.('.terminal-surface'))return;event.preventDefault();event.stopPropagation();document.querySelector<HTMLButtonElement>('.activity-bar button[aria-label*="侧栏"]')?.focus();setSidebarCollapsed(value=>!value);}
+      if(value==='b'&&!event.shiftKey&&!event.altKey){if((event.target as HTMLElement)?.closest?.('.terminal-surface'))return;event.preventDefault();event.stopPropagation();document.querySelector<HTMLButtonElement>('.activity-bar button[aria-label*="侧栏"]')?.focus();setSidebarCollapsed(value=>!value);setFocusMode(false);}
       else if (value === '/' && !event.shiftKey && !event.altKey) { if ((event.target as HTMLElement)?.closest?.('.terminal-surface')) return; event.preventDefault(); event.stopPropagation(); current.openShortcuts(); }
       else if (value === 'p' && event.shiftKey && !event.altKey) { event.preventDefault(); event.stopPropagation(); if (current.quickOpen) setQuickOpen(false); else current.openQuick(); }
-      else if (value === 'e' && event.shiftKey && !event.altKey && current.project && current.features.files) { event.preventDefault(); event.stopPropagation(); setRightSidebarView('files');setRightSidebarCollapsed(false);setFilesActivated(true);setPage('workspace'); }
-      else if (value === 'g' && event.shiftKey && !event.altKey && current.project && current.features.git) { event.preventDefault(); event.stopPropagation(); setRightSidebarView('git');setRightSidebarCollapsed(false);setPage('workspace'); }
+      else if (value === 'e' && event.shiftKey && !event.altKey && current.project && current.features.files) { event.preventDefault(); event.stopPropagation(); current.openRightSidebar('files'); }
+      else if (value === 'g' && event.shiftKey && !event.altKey && current.project && current.features.git) { event.preventDefault(); event.stopPropagation(); current.openRightSidebar('git'); }
+      else if (value === 'm' && event.shiftKey && !event.altKey && current.project && current.hasSessionView) { event.preventDefault(); event.stopPropagation(); setFocusMode(value => !value); }
+      else if (value === 'l' && event.shiftKey && !event.altKey && current.project) { event.preventDefault(); event.stopPropagation(); current.openSessionSearch(); }
+      else if ((value === 'pageup' || value === 'pagedown') && !event.shiftKey && !event.altKey && current.hasSessionView && current.cycleOpenTabs(value === 'pageup')) { event.preventDefault(); event.stopPropagation(); }
       else if (value === ',' && !event.shiftKey && !event.altKey) { event.preventDefault(); event.stopPropagation(); setQuickOpen(false); setPage('settings'); setError(''); }
       else if ((value === 'n' || value === 'o') && event.shiftKey && !event.altKey && !current.manageDisabled && !current.quickOpen) { event.preventDefault(); event.stopPropagation(); if (value === 'o') current.newProject(); else if (current.project) current.newSession(); else notify('请先添加一个项目'); }
       else if (value === 'tab' && !event.altKey && !current.quickOpen && current.page === 'workspace') { event.preventDefault(); event.stopPropagation(); current.cycleSession(event.shiftKey); }
@@ -526,6 +627,7 @@ export function App({sshWindow=false}: {sshWindow?: boolean}) {
       { label: '新建 ACP 对话', disabled: manageDisabled, action: () => { newAcpSession(value.id); opener.current = treeMenu!.opener; } },
       { label: '在文件管理器中打开', separator: true, action: () => openProjectFolder(value) },
       { label: 'Git 管理', disabled: !connected || state.apiVersion < 12, action: () => { openGit(value); } },
+      { label: 'Worktree 管理', disabled: !connected || state.apiVersion < 43, action: () => openRightSidebar('worktrees', value.id) },
       { label: '复制项目路径', action: () => void copyText(value.path, '项目路径') },
       { label: '删除项目', separator: true, danger: true, disabled: manageDisabled || hasRunning, hint: hasRunning ? '请先停止本项目全部终端' : undefined, action: () => menuModal('deleteProject', target) },
     );
@@ -605,7 +707,6 @@ export function App({sshWindow=false}: {sshWindow?: boolean}) {
   // only rerender when their own inputs change; the ref always points at the
   // latest handlers, so behavior is unchanged.
   const stableNewSession = useStableCallback(newSession);
-  const stableOpenFolder = useStableCallback(openProjectFolder);
   const stableClearFilter = useStableCallback(clearFilter);
   const stableToggle = useStableCallback((id: string) => {
     if (treeSearching) { const current=searchCollapsed??[],closing=!current.includes(id);setSearchCollapsed(closing?[...current,id]:current.filter(value=>value!==id));setCollapsed(previous=>closing?[...new Set([...previous,id])]:previous.filter(value=>value!==id)); }
@@ -623,15 +724,15 @@ export function App({sshWindow=false}: {sshWindow?: boolean}) {
 
   return <PluginNoticeContext.Provider value={(name,notice)=>notify(name+'：'+notice.message,undefined,notice.level)}><ExtensionsContext.Provider value={state.extensions}><div className={sshWindow?"ssh-window app":"app"}>
     {!sshWindow&&<><ResourceMonitor enabled={features.resources && connected && state.apiVersion >= HOST_METRICS_API_VERSION} />
-    <ActivityBar snapshot={state.extensions} activities={state.agentActivities} sessionUnread={localUnread} selected={page==='workspace'?extensionView:null} sessionSelected={page==='workspace'&&!extensionView} investigationsSelected={page==='investigations'} onInvestigations={state.apiVersion >= INVESTIGATION_API_VERSION ? () => { setExtensionView(null); setInvestigationsOpened(true); setPage('investigations'); } : undefined} sidebarCollapsed={sidebarCollapsed} draftDirty={draftDirty} appearance={features.appearance?<AppearanceToggle/>:undefined} onSessions={()=>{setExtensionView(null);setPage('workspace');setSidebarCollapsed(false);}} onToggleSidebar={()=>setSidebarCollapsed(value=>{if(extensionView)saveStored('berth.viewSidebar:'+extensionView.pluginId,String(!value));return !value;})} onSelect={stableSelectView} onManage={stableOpenPlugins} onSettings={()=>{setPage('settings');setError('');}} />
-    <ResizableSidebar collapsed={sidebarCollapsed} side="left">
+    <ActivityBar snapshot={state.extensions} activities={state.agentActivities} sessionUnread={localUnread} selected={page==='workspace'?extensionView:null} sessionSelected={page==='workspace'&&!extensionView} investigationsSelected={page==='investigations'} onInvestigations={state.apiVersion >= INVESTIGATION_API_VERSION ? openInvestigations : undefined} sidebarCollapsed={sidebarCollapsed || focusedWorkspace} draftDirty={draftDirty} appearance={features.appearance?<AppearanceToggle/>:undefined} onSessions={()=>{setExtensionView(null);setPage('workspace');setSidebarCollapsed(false);setFocusMode(false);}} onToggleSidebar={()=>{if(focusedWorkspace){setFocusMode(false);setSidebarCollapsed(false);return;}setSidebarCollapsed(value=>{if(extensionView)saveStored('berth.viewSidebar:'+extensionView.pluginId,String(!value));return !value;});}} onSelect={stableSelectView} onManage={stableOpenPlugins} onSettings={()=>{setPage('settings');setError('');}} />
+    <ResizableSidebar collapsed={sidebarCollapsed} side="left" hidden={focusedWorkspace}>
       <div id="sidebar-content" className="sidebar-content" hidden={sidebarCollapsed}>
-        <div className="brand"><img className="brand-mark" src={appIcon} alt="" /><div><strong>AgentBerth</strong><small>泊栈 · 项目开发工作台</small></div></div>
+        <div className="brand"><img className="brand-mark" src={appIcon} alt="" /><div><strong>AgentBerth</strong></div></div>
         <button className="quick-link" onClick={openQuick} title="Ctrl+Shift+P">快速切换<kbd>Ctrl+Shift+P</kbd></button>
       <div id="sidebar-panel-sessions" className="sidebar-panel" aria-label="会话管理">
       <div className="sidebar-heading"><span>项目与会话</span><div className="tree-actions">{enhancedAcp&&!!acpAgents.length&&<button type="button" className="icon-button" aria-label="ACP 会话历史" title="ACP 会话历史" onClick={event=>{acpHistoryOpener.current=event.currentTarget;setAcpHistoryOpen(true);}}><Icon kind="history"/></button>}<button type="button" className="icon-button" aria-label="全部展开" title="全部展开" disabled={!workspaceProjects.length} onClick={()=>{setCollapsed([]);setSearchCollapsed([]);}}><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true"><path d="m4 3 4 3 4-3M4 9l4 3 4-3"/></svg></button><button type="button" className="icon-button" aria-label="全部折叠" title="全部折叠" disabled={!workspaceProjects.length} onClick={()=>{const ids=workspaceProjects.map(project=>project.id);setCollapsed(ids);setSearchCollapsed(ids);}}><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true"><path d="m4 6 4-3 4 3M4 12l4-3 4 3"/></svg></button><button className="icon-button" aria-label="添加项目" onClick={newProject} disabled={manageDisabled}><Icon kind="plus" /></button></div></div>
-      {workspaceProjects.length > 0 && <div className="tree-search"><input className="search" placeholder="搜索项目、会话或目录…" value={search} onChange={event => setSearch(event.target.value)} aria-label="搜索项目和会话" /><select className="session-filter" aria-label="筛选会话" value={filter} onChange={event => setFilter(event.target.value)}><option value="all">全部会话</option><option value="active">运行中</option><option value="inactive">未运行</option>{Object.entries(agentNames).filter(([value])=>value==='shell'||value!=='custom'&&features.agents&&(!['codex','claude','opencode','pi'].includes(value)||extensionEnabled(state.extensions,'agent.'+value))).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select>{(search || filter !== 'all') && <button className="clear-filter" onClick={clearFilter}>清除筛选</button>}</div>}
-      <ProjectTree acpWaiting={acpWaiting} unread={unread} projects={workspaceProjects} sessions={sidebarSessions} projectId={page === 'workspace' ? projectId : ''} sessionId={page === 'workspace' ? sessionId : ''} collapsed={treeSearching?(searchCollapsed??[]):collapsed} query={deferredSearch} filter={filter} names={agentNames} disabled={manageDisabled} onToggle={stableToggle} onProject={selectProject} onSession={selectSession} onNewSession={stableNewSession} onOpenFolder={stableOpenFolder} onMenu={setTreeMenu} onMove={reorderSidebar} onClearFilter={stableClearFilter} />
+      {workspaceProjects.length > 0 && <div className="tree-search"><input ref={sessionSearch} className="search" onKeyDown={event=>{if(event.key==='Escape'&&!event.nativeEvent.isComposing&&search){event.preventDefault();setSearch('');}}} placeholder="搜索项目、会话或目录…" value={search} onChange={event => setSearch(event.target.value)} aria-label="搜索项目和会话" /><select className="session-filter" aria-label="筛选会话" value={filter} onChange={event => setFilter(event.target.value)}><option value="all">全部会话</option><option value="active">运行中{sidebarRunning ? ` (${sidebarRunning})` : ''}</option><option value="inactive">未运行</option>{Object.entries(agentNames).filter(([value])=>value==='shell'||value!=='custom'&&features.agents&&(!['codex','claude','opencode','pi'].includes(value)||extensionEnabled(state.extensions,'agent.'+value))).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select>{(search || filter !== 'all') && <button className="clear-filter" onClick={()=>{clearFilter();sessionSearch.current?.focus();}}>清除筛选</button>}</div>}
+      <ProjectTree acpWaiting={acpWaiting} unread={unread} projects={workspaceProjects} sessions={sidebarSessions} projectId={page === 'workspace' ? projectId : ''} sessionId={page === 'workspace' ? sessionId : ''} collapsed={treeSearching?(searchCollapsed??[]):collapsed} query={deferredSearch} filter={filter} names={agentNames} disabled={manageDisabled} onToggle={stableToggle} onProject={selectTreeProject} onSession={selectSession} onNewSession={stableNewSession} onMenu={setTreeMenu} onMove={reorderSidebar} onClearFilter={stableClearFilter} />
       </div>
         <div className="workspace-resources"><span>工作台</span><ResourceBadge scope="workspace" full /><ResourceBadge scope="application" id="deepseek-harness" /></div>
         <div className="sidebar-bottom"><span className={'dot '+(connected?'live':'')} /><span role="status">{connected ? '后台已连接' : '后台未连接'}</span><button className="text-button" disabled={busy} onClick={() => void window.berth?.reconnect().catch(reason => setError(String(reason)))}>重连</button></div>
@@ -642,10 +743,16 @@ export function App({sshWindow=false}: {sshWindow?: boolean}) {
       {(busy || Object.keys(pendingActions).length > 0) && <div className="action-progress" role="progressbar" aria-label="正在处理" />}
       <header className="topbar workbench-header" ref={workbenchHeader} tabIndex={-1} data-session-id={hasSessionView?session?.id:undefined} aria-label="工作区信息">
         <div className="workbench-identity">{page==='workspace'&&extensionView&&selectedExtension?<h1>{selectedExtension.manifest.views.find(v=>v.id===extensionView.viewId)?.title}</h1>:page==='workspace'&&project?<><h1 className="project-name" title={project.name+'\n'+(selectedWorktreePath??project.path)}>{project.name}</h1><span className="workbench-separator" aria-hidden="true">/</span><h2 className="workbench-session-title" title={session?session.title+' · '+(session.service?'服务终端':agentNames[session.agent]):undefined}>{tab==='preview'?'文件预览':session?.title??'项目工作区'}</h2>{session&&tab!=='preview'&&<span className={`badge ${active(session)?'live-badge':''}`}>{statusNames[session.latestRun?.status??'']??'待启动'}</span>}</>:<span className="workbench-page-title">AgentBerth</span>}</div>
-        <div className="topbar-status"><NotificationCenter notices={notices} open={notificationOpen} onOpenChange={changeNotificationOpen} onDismiss={closeNotice} onClear={()=>setNotices([])} onCopy={text=>void copyText(text,'通知')} />{features.ssh&&state.apiVersion>=21&&<button type="button" className={`workbench-control ssh-toggle${!sshWindowState.detached&&sshOpen&&page==='workspace'?' selected':''}`} aria-label={sshRunning>0?`SSH 面板，${sshRunning} 个连接`:'SSH 面板'} aria-expanded={!sshWindowState.detached&&sshOpen&&page==='workspace'} aria-controls="ssh-workspace-dock" onClick={()=>{if(sshWindowState.detached){void changeSshWindow('open').catch(reason=>setError(String(reason)));return;}setSshOpen(previous=>page!=='workspace'||!previous);setPage('workspace');}} title={sshWindowState.detached?'SSH 已在独立窗口中，点击前往':sshRunning>0?`${sshRunning} 个 SSH 连接正在运行`:undefined}><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3m6 0h4"/></svg><span className="workbench-control-label">SSH</span>{sshUnread&&<span className="workbench-output-indicator" role="img" aria-label="SSH 有新输出" title="SSH 有新输出"/>}{sshRunning>0&&<span className="ssh-count" aria-hidden="true">{sshRunning>99?'99+':sshRunning}</span>}</button>}{features.git && page === 'workspace' && !extensionView && project && <GitBranch key={`${project.id}:${project.path}:${selectedWorktreePath ?? 'main'}`} project={project} enabled={connected && state.apiVersion >= 13} worktreePath={selectedWorktreePath} onOpen={() => openGit(project)} />}<button type="button" className={`workbench-control status-summary${statusOpen ? ' selected' : ''}`} aria-label={`运行状态详情 · 本机终端 ${running-sshRunning} / ${state.maxActiveTerminals}`} aria-expanded={statusOpen} onClick={() => { setNotificationOpen(false); setStatusOpen(value => !value); }}><span className={`dot ${connected ? 'live' : ''}`} /><span className="status-label">本机</span><span>{state.apiVersion>=27?`${running-sshRunning} / ${state.maxActiveTerminals}`:`${running} 个终端`}</span><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="m3 5 3 3 3-3" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round"/></svg></button><div className="status-popover" data-native-overlay={statusOpen?'status':undefined} hidden={!statusOpen} role="group" aria-label="运行状态详情"><div className="status-detail"><span>SSH 连接</span><strong>{sshRunning} / {state.maxSshTerminals}</strong></div><div className="status-detail"><span>后台服务</span><strong>{connected ? '已连接' : '未连接'}</strong></div>{page==='workspace'&&!extensionView&&session&&active(session)&&<div className="status-detail"><span>当前会话</span><ResourceBadge scope="session" id={session.id} runId={session.latestRun?.id} full/></div>}<div className="status-detail"><span>偏好与更多</span><button type="button" className="text-button" onClick={() => { setStatusOpen(false); setPage('settings'); }}>打开设置</button></div></div>{page==='workspace'&&extensionView&&<button type="button" className="icon-button workbench-control" aria-label="关闭插件视图" title="关闭插件视图" onClick={()=>setExtensionView(null)}>×</button>}</div>
+        <div className="topbar-status">{investigationLink && <button type="button" className="workbench-control icon-button investigation-return"
+          aria-label="返回排查任务" title={'返回排查任务 · '+investigationLink.title} onClick={() => {
+            setInvestigationTarget({ id: investigationLink.id, archived: investigationLink.archived, nonce: ++investigationSequence.current });
+            openInvestigations();
+          }}><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true"><path d="m7 4-4 4 4 4M3 8h10"/></svg></button>}{hasSessionView && project && <button type="button" className="workbench-control icon-button focus-toggle"
+          aria-label="专注模式" aria-pressed={focusedWorkspace} aria-keyshortcuts="Control+Shift+M"
+          title={focusedWorkspace ? '退出专注模式 · Ctrl+Shift+M' : '专注模式 · Ctrl+Shift+M'} onClick={() => setFocusMode(value => !value)}><Icon kind="focus"/></button>}<NotificationCenter notices={notices} open={notificationOpen} onOpenChange={changeNotificationOpen} onDismiss={closeNotice} onClear={()=>setNotices([])} onCopy={text=>void copyText(text,'通知')} />{features.ssh&&state.apiVersion>=21&&<button type="button" className={`workbench-control ssh-toggle${!sshWindowState.detached&&sshOpen&&page==='workspace'?' selected':''}`} aria-label={sshRunning>0?`SSH 面板，${sshRunning} 个连接`:'SSH 面板'} aria-expanded={!sshWindowState.detached&&sshOpen&&page==='workspace'} aria-controls="ssh-workspace-dock" onClick={()=>{if(sshWindowState.detached){void changeSshWindow('open').catch(reason=>setError(String(reason)));return;}setSshOpen(previous=>focusedWorkspace||page!=='workspace'||!previous);setFocusMode(false);setPage('workspace');}} title={sshWindowState.detached?'SSH 已在独立窗口中，点击前往':sshRunning>0?`${sshRunning} 个 SSH 连接正在运行`:undefined}><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3m6 0h4"/></svg><span className="workbench-control-label">SSH</span>{sshUnread&&<span className="workbench-output-indicator" role="img" aria-label="SSH 有新输出" title="SSH 有新输出"/>}{sshRunning>0&&<span className="ssh-count" aria-hidden="true">{sshRunning>99?'99+':sshRunning}</span>}</button>}{features.git && page === 'workspace' && !extensionView && project && <GitBranch key={`${project.id}:${project.path}:${selectedWorktreePath ?? 'main'}`} project={project} enabled={connected && state.apiVersion >= 13} worktreePath={selectedWorktreePath} onOpen={() => openGit(project)} />}<button type="button" className={`workbench-control status-summary${statusOpen ? ' selected' : ''}`} aria-label={`运行状态详情 · 本机终端 ${running-sshRunning} / ${state.maxActiveTerminals}`} aria-expanded={statusOpen} onClick={() => { setNotificationOpen(false); setStatusOpen(value => !value); }}><span className={`dot ${connected ? 'live' : ''}`} /><span className="status-label">本机</span><span>{state.apiVersion>=27?`${running-sshRunning} / ${state.maxActiveTerminals}`:`${running} 个终端`}</span><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="m3 5 3 3 3-3" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round"/></svg></button><div className="status-popover" data-native-overlay={statusOpen?'status':undefined} hidden={!statusOpen} role="group" aria-label="运行状态详情"><div className="status-detail"><span>SSH 连接</span><strong>{sshRunning} / {state.maxSshTerminals}</strong></div><div className="status-detail"><span>后台服务</span><strong>{connected ? '已连接' : '未连接'}</strong></div>{page==='workspace'&&!extensionView&&session&&active(session)&&<div className="status-detail"><span>当前会话</span><ResourceBadge scope="session" id={session.id} runId={session.latestRun?.id} full/></div>}<div className="status-detail"><span>偏好与更多</span><button type="button" className="text-button" onClick={() => { setStatusOpen(false); setPage('settings'); }}>打开设置</button></div></div>{page==='workspace'&&extensionView&&<button type="button" className="icon-button workbench-control" aria-label="关闭插件视图" title="关闭插件视图" onClick={()=>setExtensionView(null)}>×</button>}</div>
       </header>
       {!loading && hasLoadedState && <SessionTabs opened={openedTabs} background={backgroundTabs} projects={tabProjects} activeId={activeTabId}
-        unread={unread} onOpen={openWorkspaceSessionTab} onClose={closeWorkspaceSessionTab} onEmptyFocus={focusWorkbenchHeader} />}
+        unread={unread} onOpen={openWorkspaceSessionTab} onClose={closeWorkspaceSessionTab} onNew={hasSessionView && project ? () => newSession() : undefined} newDisabled={manageDisabled} onEmptyFocus={focusWorkbenchHeader} />}
       {extensionView&&selectedExtension&&page==='workspace'&&<section className="extension-page"><div className="extension-task-document" hidden={!!extensionView.sessionId}><ExtensionView key={selectedExtension.manifest.id+':'+selectedExtension.generation} plugin={selectedExtension} viewId={extensionView.viewId} initialTaskId={extensionView.taskId} onArtifact={(location,opener)=>setArtifactPreview({location,opener})} suspended={!!artifactPreview||!!modal||quickOpen||shortcutsOpen||!!treeMenu||!!pluginSettingsRequest||notificationOpen||statusOpen||!!extensionView.sessionId} onError={setError}/></div>{extensionView.sessionId&&(()=>{const internal=state.sessions.find(value=>value.id===extensionView.sessionId&&value.owner?.pluginId===selectedExtension.manifest.id);return internal?<section className="extension-owned-conversation" aria-label="Superagent 内部会话"><header><button className="subtle" onClick={()=>setExtensionView(previous=>previous?{...previous,sessionId:undefined}:null)}>← 返回任务</button><strong>{internal.title}</strong></header><AcpConversation key={internal.id} session={internal} connected={connected} task={{title:internal.title,label:state.agentActivities?.find(activity=>activity.taskId===internal.owner?.taskId&&activity.pluginId===internal.owner?.pluginId)?.label??'任务内部会话',onOpen:()=>setExtensionView(previous=>previous?{...previous,sessionId:undefined}:null)}} onOpenFile={(path,line)=>{setExtensionView(null);setProjectId(internal.projectId);setSelectedWorktreePath(internal.worktreePath??null);setRightSidebarView('files');setRightSidebarCollapsed(false);setPage('workspace');setFilesActivated(true);setFileTarget({projectId:internal.projectId,query:path+(line?':'+line:''),nonce:++fileTargetSequence.current});setTab('preview');}}/></section>:<div className="empty-page">内部会话已删除<button onClick={()=>setExtensionView(previous=>previous?{...previous,sessionId:undefined}:null)}>返回任务</button></div>;})()}</section>}
       {!hasLoadedState && error ? <div className="empty-page startup-failure" role="alert">
         <h2>无法连接工作空间</h2>
@@ -659,7 +766,10 @@ export function App({sshWindow=false}: {sshWindow?: boolean}) {
 
       </div> : loading ? <WorkspaceSkeleton /> : <>
         {!sshWindow && investigationsOpened && state.apiVersion >= INVESTIGATION_API_VERSION && <Suspense fallback={page === 'investigations' ? <WorkspaceSkeleton /> : null}><InvestigationWorkbench visible={page === 'investigations'} connected={connected}
-          projects={workspaceProjects} sessions={state.sessions} platform={state.platform} onSession={openWorkspaceSessionTab}
+          projects={workspaceProjects} sessions={state.sessions} platform={state.platform} target={investigationTarget} onSession={(item,repo,task)=>{
+            if (repo.checkout) investigationLinks.current.set(JSON.stringify([repo.projectId, repo.checkout.path]), task);
+            selectSession(item.projectId,item.id);
+          }}
           onNewSession={newInvestigationSession} onGit={openInvestigationGit} onCopyPath={path => void copyText(path, '工作区路径')} onError={setError}/></Suspense>}
         <div className="plugins-host" hidden={page !== 'plugins'}>{page === 'plugins' && <PluginCenter tab={pluginTab} onTabChange={setPluginTab} projects={workspaceProjects} currentProjectId={projectId} apiVersion={state.apiVersion} openPluginId={requestedPlugin} onOpenHandled={()=>setRequestedPlugin(null)} onError={setError}/>}</div><div className="settings-host" hidden={page !== 'settings'}>{page === 'settings' && <SettingsPage projects={workspaceProjects} currentProjectId={projectId} connected={connected} apiVersion={state.apiVersion} agents={state.agents ?? []} settings={state.settings} draft={draftDirty ? settingsDraft!.value : state.settings} onChange={value => setSettingsDraft(JSON.stringify(value) === JSON.stringify(state.settings) ? null : { base: state.settings, value })} onDiscard={() => { setSettingsDraft(null); setError(''); }} conflict={draftConflict} onError={setError} error={error} platform={state.platform} busy={busy} disabled={manageDisabled} restartDisabled={busy || !connected} running={running} onSave={async (value: Settings) => { const result = await perform<Settings>('saveSettings', { ...value }); if (result !== undefined) { setSettingsDraft(null); return true; } return false; }} onRestart={() => openModal('restart')} />}</div><div className="workbench-split" hidden={page !== 'workspace'||!!extensionView||!features.workspace}><div className="workspace-host" hidden={!project&&sshOpen}>{!project ? <div className="empty-page welcome"><div className="welcome-symbol"><Icon kind="terminal" /></div><h1>项目工作台</h1>{/* Projects and sessions are discoverable through the primary actions. */}<div className="welcome-actions"><button className="primary" onClick={newProject} disabled={manageDisabled}><Icon kind="plus" />添加第一个项目</button><button className="subtle" onClick={() => void window.berth.openExternal('https://github.com/Tan90degrees/AgentBerth/blob/main/README.md').catch(reason => setError(String(reason)))}>查看使用说明</button></div><button type="button" className="text-button welcome-shortcuts-link" onClick={openShortcuts}>查看键盘快捷键<kbd>Ctrl+/</kbd></button></div> : <>
 
@@ -675,38 +785,46 @@ export function App({sshWindow=false}: {sshWindow?: boolean}) {
               {tab === 'terminal' && !acpSession && session?.latestRun?.status === 'running' && <button className="hide-terminal" onClick={() => setTerminalVisible(value => !value)}>{terminalVisible ? '收起终端' : '接回终端'}</button>}
             </div>
             {!session && tab === 'terminal' && <div className="empty-page session-empty"><div className="welcome-symbol"><Icon kind="terminal" /></div><h2>选择会话</h2><div className="empty-actions"><button className="primary" onClick={() => newSession()} disabled={manageDisabled}><Icon kind="plus" />新建会话</button><button className="subtle" disabled={manageDisabled} onClick={()=>newAcpSession()}>新建 ACP 对话</button><button className="subtle" onClick={openQuick}>快速切换 <kbd>Ctrl+Shift+P</kbd></button></div>{/* 首次使用通过添加项目、新建会话和快速切换操作表达。 */}</div>}
-            {session && <div id="workspace-panel-terminal" className="terminal-panel workspace-panel" role="tabpanel" aria-labelledby="workspace-tab-terminal" hidden={tab !== 'terminal'}>{session.service?<ServiceTerminal key={session.id+':'+connectionEpoch} session={session} connected={connected} fontSize={state.settings.fontSize} windowsPty={windowsPty} onError={setError}/>:acpSession?<AcpConversation key={session.id} session={session} connected={connected} enhanced={enhancedAcp} richMedia={state.apiVersion>=ACP_STREAM_API_VERSION} onHistory={enhancedAcp?opener=>{acpHistoryOpener.current=opener;setAcpHistoryOpen(true);}:undefined} projectPath={project?.path} focusRequest={acpRequest?.sessionId===session.id?acpRequest:undefined} task={(()=>{const activity=state.agentActivities?.find(item=>item.kind==='superagent'&&item.managedSessionIds.includes(session.id)&&item.pluginId&&item.taskId);return activity?{title:activity.title,label:activity.label,onOpen:()=>{setPage('workspace');setExtensionView({pluginId:activity.pluginId!,viewId:'tasks',taskId:activity.taskId});}}:undefined;})()} onOpenFile={(path,line)=>{setSelectedWorktreePath(session.worktreePath??null);openPath(path+(line?':'+line:''));}}/>:<>{session.latestRun?.error && <div className="launch-error" role="alert"><strong>{session.latestRun?.status === 'interrupted' ? '上次运行已中断' : '启动未完成'}</strong><p>{session.latestRun.error}</p><p>可在下方重试启动，或编辑会话后重试。</p></div>}{connected && session.latestRun?.status !== 'running' ? <TerminalState historyAvailable={canHistory || canResume} recordOutput={recordOutput} run={session.latestRun} disabled={manageDisabled} busy={busy} onStart={() => { void perform('start', { sessionId: session.id, resume: false, cols: 100, rows: 30 }); }} onEdit={() => editSession(session)} onResume={canResume && session.nativeSessionId ? () => { void perform('start', { sessionId: session.id, resume: true, cols: 100, rows: 30 }); } : undefined} onOutput={() => { if (session.latestRun) { setViewingRun({ sessionId, runId: session.latestRun.id }); setTab('runs'); } }} /> : connected && terminalVisible ? <TerminalView key={`${session.id}:${session.latestRun?.id}:${connectionEpoch}`} sessionId={sessionId} remoteSession={!!session.remote} inputEnabled windowsPty={windowsPty} orderedResize={state.apiVersion >= 9} binaryMouse={state.apiVersion >= 16} fontSize={state.settings.fontSize} autoFocus={forceTerminalFocus || page === 'workspace' && !modal && !quickOpen && !shortcutsOpen && !treeMenu && !(rightSidebarView==='git'&&!rightSidebarCollapsed) && tab === 'terminal'} onFocusReady={forceTerminalFocus?()=>setForceTerminalFocus(false):undefined} onError={setError} onOpenPath={features.files && !session.remote && state.apiVersion >= 17 ? openPath : undefined} /> : <div className="empty-page"><Icon kind="terminal" /><h2>{connected ? '终端已收起' : '后台连接已断开'}</h2><p>{connected ? '运行中的任务仍在后台继续。' : '重新连接后接回终端。'}</p><button className="subtle" onClick={() => connected ? setTerminalVisible(true) : void window.berth.reconnect().catch(reason => setError(String(reason)))}>{connected ? '接回终端' : '重新连接'}</button></div>}<footer className="terminal-footer"><span>{session.latestRun ? `${active(session) ? '运行' : '上次运行'} ${session.latestRun.id.slice(0, 8)}${active(session) && !session.remote ? ` · PID ${session.latestRun.pid ?? '—'}` : ''}` : '尚未启动'} · {session.latestRun ? session.latestRun.shell?.split(/[\\/]/).at(-1) || '历史终端' : terminalNames[(session.terminal ?? state.settings.terminal).profile]}</span>{/* 进程独立于窗口；停止与退出后果在操作确认中展示。 */}</footer></>}</div>}
+            {session && <div id="workspace-panel-terminal" className="terminal-panel workspace-panel" role="tabpanel" aria-labelledby="workspace-tab-terminal" hidden={tab !== 'terminal'}>{session.service?<ServiceTerminal key={session.id+':'+connectionEpoch} session={session} connected={connected} fontSize={state.settings.fontSize} windowsPty={windowsPty} onError={setError}/>:acpSession?<AcpConversation key={session.id} session={session} connected={connected} enhanced={enhancedAcp} richMedia={state.apiVersion>=ACP_STREAM_API_VERSION} onHistory={enhancedAcp?opener=>{acpHistoryOpener.current=opener;setAcpHistoryOpen(true);}:undefined} projectPath={project?.path} focusRequest={acpRequest?.sessionId===session.id?acpRequest:undefined} task={(()=>{const activity=state.agentActivities?.find(item=>item.kind==='superagent'&&item.managedSessionIds.includes(session.id)&&item.pluginId&&item.taskId);return activity?{title:activity.title,label:activity.label,onOpen:()=>{setPage('workspace');setExtensionView({pluginId:activity.pluginId!,viewId:'tasks',taskId:activity.taskId});}}:undefined;})()} onOpenFile={(path,line)=>{setSelectedWorktreePath(session.worktreePath??null);openPath(path+(line?':'+line:''));}}/>:<>{session.latestRun?.error && <div className="launch-error" role="alert"><strong>{session.latestRun?.status === 'interrupted' ? '上次运行已中断' : '启动未完成'}</strong><p>{session.latestRun.error}</p><p>可在下方重试启动，或编辑会话后重试。</p></div>}{connected && session.latestRun?.status !== 'running' ? <TerminalState historyAvailable={canHistory || canResume} recordOutput={recordOutput} run={session.latestRun} disabled={manageDisabled} busy={busy} onStart={() => { void perform('start', { sessionId: session.id, resume: false, cols: 100, rows: 30 }); }} onEdit={() => editSession(session)} onResume={canResume && session.nativeSessionId ? () => { void perform('start', { sessionId: session.id, resume: true, cols: 100, rows: 30 }); } : undefined} onOutput={() => { if (session.latestRun) { setViewingRun({ sessionId, runId: session.latestRun.id }); setTab('runs'); } }} /> : connected && terminalVisible ? <TerminalView key={`${session.id}:${session.latestRun?.id}:${connectionEpoch}`} sessionId={sessionId} remoteSession={!!session.remote} inputEnabled windowsPty={windowsPty} orderedResize={state.apiVersion >= 9} binaryMouse={state.apiVersion >= 16} fontSize={state.settings.fontSize} autoFocus={forceTerminalFocus || page === 'workspace' && !modal && !quickOpen && !shortcutsOpen && !treeMenu && !(rightSidebarView!=='files'&&!rightSidebarCollapsed&&!focusedWorkspace) && tab === 'terminal'} onFocusReady={forceTerminalFocus?()=>setForceTerminalFocus(false):undefined} onError={setError} onOpenPath={features.files && !session.remote && state.apiVersion >= 17 ? openPath : undefined} /> : <div className="empty-page"><Icon kind="terminal" /><h2>{connected ? '终端已收起' : '后台连接已断开'}</h2><p>{connected ? '运行中的任务仍在后台继续。' : '重新连接后接回终端。'}</p><button className="subtle" onClick={() => connected ? setTerminalVisible(true) : void window.berth.reconnect().catch(reason => setError(String(reason)))}>{connected ? '接回终端' : '重新连接'}</button></div>}<footer className="terminal-footer"><span>{session.latestRun ? `${active(session) ? '运行' : '上次运行'} ${session.latestRun.id.slice(0, 8)}${active(session) && !session.remote ? ` · PID ${session.latestRun.pid ?? '—'}` : ''}` : '尚未启动'} · {session.latestRun ? session.latestRun.shell?.split(/[\\/]/).at(-1) || '历史终端' : terminalNames[(session.terminal ?? state.settings.terminal).profile]}</span>{/* 进程独立于窗口；停止与退出后果在操作确认中展示。 */}</footer></>}</div>}
             {session && (tab === 'history' || tab === 'runs' && recordOutput) && <SessionInsights key={session.id} session={session} projectPath={project?.path ?? ''} definition={sessionDefinition} label={agentNames[session.agent]} tab={tab === 'history' ? 'history' : 'runs'} apiVersion={state.apiVersion} connected={connected} canHistory={canHistory} canResume={canResume} disabled={manageDisabled} windowsPty={windowsPty} fontSize={state.settings.fontSize} viewingRunId={outputRunId} insightsRevision={insightsRevision} onViewingRun={(runId, targetSessionId) => setViewingRun(runId ? { sessionId: targetSessionId, runId } : null)} onTabChange={setTab} onManualLink={openLink} onCopyText={copyText} onNotice={notify} onDeleted={handleDeleted} onError={setError} />}
             <div id="workspace-panel-preview" className="workspace-panel preview-panel" role="tabpanel" aria-labelledby="workspace-tab-preview" hidden={tab !== 'preview'} ref={setFilePreviewHost}>{gitPreview?.projectId === projectId && <Suspense fallback={<p>正在准备差异预览…</p>}><GitDiffPreview request={gitPreview} connected={connected} onChange={staged => setGitPreview(value => value ? { ...value, staged } : null)} onBack={() => setGitPreview(null)} /></Suspense>}</div>
           </div>
         </section>
-      </>}</div><div id="ssh-workspace-dock" className="ssh-dock-slot" hidden={!features.ssh||!sshOpen}>{features.ssh&&sshWindowReady&&!sshWindowState.detached&&<SshDock onWindow={()=>changeSshWindow('open')} unread={unread} state={state} visible={sshOpen&&page==='workspace'} connected={connected} sessionId={sshSessionId} onSelect={setSshSessionId} onClose={()=>setSshOpen(false)} onMenu={setTreeMenu} onError={setError} connectionEpoch={connectionEpoch} onOpenConnection={openSavedSsh} onStart={startSsh} hasLocal={!!project} />}</div></div></>}
+      </>}</div><div id="ssh-workspace-dock" className="ssh-dock-slot" hidden={!features.ssh||!sshOpen||focusedWorkspace}>{features.ssh&&sshWindowReady&&!sshWindowState.detached&&<SshDock onWindow={()=>changeSshWindow('open')} unread={unread} state={state} visible={sshOpen&&page==='workspace'&&!focusedWorkspace} connected={connected} sessionId={sshSessionId} onSelect={setSshSessionId} onClose={()=>setSshOpen(false)} onMenu={setTreeMenu} onError={setError} connectionEpoch={connectionEpoch} onOpenConnection={openSavedSsh} onStart={startSsh} hasLocal={!!project} />}</div></div></>}
     </main>
-    <ResizableSidebar collapsed={rightSidebarCollapsed} side="right" hidden={page === 'investigations'}>
-      {rightSidebarCollapsed?<div className="right-sidebar-rail" aria-label="右侧工具栏">
-        <button type="button" className="icon-button" aria-label="打开文件" title="文件 · Ctrl+Shift+E" disabled={!features.files||!project||state.apiVersion<16} onClick={()=>{setRightSidebarView('files');setRightSidebarCollapsed(false);setFilesActivated(true);setPage('workspace');}}><Icon kind="folder"/></button>
-        <button type="button" className="icon-button" aria-label="打开 Git" title="Git · Ctrl+Shift+G" disabled={!features.git||!project} onClick={()=>{setRightSidebarView('git');setRightSidebarCollapsed(false);setPage('workspace');}}><Icon kind="git"/></button>
-      </div>:<div className="right-sidebar-content">
-        <header className="right-sidebar-header"><div className="right-sidebar-tabs" role="tablist" aria-label="右侧工具">
-          <button type="button" role="tab" aria-selected={rightSidebarView==='files'} onClick={()=>{setRightSidebarView('files');setFilesActivated(true);}} disabled={!features.files||!project||state.apiVersion<16}><Icon kind="folder"/>文件</button>
-          <button type="button" role="tab" aria-selected={rightSidebarView==='git'} onClick={()=>setRightSidebarView('git')} disabled={!features.git||!project}><Icon kind="git"/>Git</button>
-        </div><button type="button" className="icon-button right-sidebar-collapse" aria-label="折叠右侧栏" title="折叠右侧栏" onClick={()=>setRightSidebarCollapsed(true)}>×</button></header>
-        <div id="right-sidebar-panel-files" className="right-sidebar-panel" hidden={rightSidebarView!=='files'}>
+    <ResizableSidebar collapsed={rightSidebarCollapsed} side="right" hidden={!hasSessionView || focusedWorkspace}>
+      {rightSidebarCollapsed ? <div className="right-sidebar-rail" aria-label="右侧工具栏">
+        <button type="button" className="icon-button" aria-label="打开文件" title="文件 · Ctrl+Shift+E" disabled={!features.files||!project||state.apiVersion<16} onClick={()=>openRightSidebar('files')}><Icon kind="folder"/></button>
+        <button type="button" className="icon-button" aria-label="打开 Git" title="Git · Ctrl+Shift+G" disabled={!features.git||!project} onClick={()=>openRightSidebar('git')}><Icon kind="git"/></button>
+        {state.apiVersion>=43 && <button type="button" className="icon-button" aria-label="打开 Worktree" title="管理工作树" disabled={!features.git||!project} onClick={()=>openRightSidebar('worktrees')}><Icon kind="worktree"/></button>}
+      </div> : <div className="right-sidebar-content">
+        <header className="right-sidebar-header">
+          <div className="right-sidebar-tabs" role="tablist" aria-label="右侧工具" onKeyDown={handleTabKeyDown}>
+            <button type="button" role="tab" id="right-tool-files" aria-controls="right-sidebar-panel-files" tabIndex={rightSidebarView==='files'?0:-1} aria-selected={rightSidebarView==='files'} onClick={()=>openRightSidebar('files')} disabled={!features.files||!project||state.apiVersion<16}><Icon kind="folder"/>文件</button>
+            <button type="button" role="tab" id="right-tool-git" aria-controls="right-sidebar-panel-git" tabIndex={rightSidebarView==='git'?0:-1} aria-selected={rightSidebarView==='git'} onClick={()=>openRightSidebar('git')} disabled={!features.git||!project}><Icon kind="git"/>Git</button>
+            {state.apiVersion>=43 && <button type="button" role="tab" id="right-tool-worktrees" aria-label="Worktree" aria-controls="right-sidebar-panel-worktrees" tabIndex={rightSidebarView==='worktrees'?0:-1} aria-selected={rightSidebarView==='worktrees'} onClick={()=>openRightSidebar('worktrees')} disabled={!features.git||!project}><Icon kind="worktree"/>工作树</button>}
+          </div>
+          <button type="button" className="icon-button right-sidebar-collapse" aria-label="折叠右侧栏" title="折叠右侧栏" onClick={()=>setRightSidebarCollapsed(true)}>×</button>
+        </header>
+        <div id="right-sidebar-panel-files" role="tabpanel" aria-labelledby="right-tool-files" className="right-sidebar-panel" hidden={rightSidebarView!=='files'}>
           <div className="file-project-picker"><select aria-label="文件所属项目" value={projectId} onChange={event=>{selectProject(event.target.value);setFileTarget(null);}}>{workspaceProjects.map(item=><option key={item.id} value={item.id}>{item.name}</option>)}</select></div>
           <div className="sidebar-files-host" ref={setFileTreeHost}/>
         </div>
-        <div id="right-sidebar-panel-git" className="right-sidebar-panel" hidden={rightSidebarView!=='git'}>
+        <div id="right-sidebar-panel-git" role="tabpanel" aria-labelledby="right-tool-git" className="right-sidebar-panel" hidden={rightSidebarView!=='git'}>
           <div className="file-project-picker"><select aria-label="Git 所属项目" value={projectId} onChange={event=>selectProject(event.target.value)}>{workspaceProjects.map(item=><option key={item.id} value={item.id}>{item.name}</option>)}</select></div>
-          {features.git&&project&&<WorktreeManager key={project.id+':'+project.path} project={project} enabled={connected&&state.apiVersion>=43} visible={rightSidebarView==='git'&&!rightSidebarCollapsed&&page==='workspace'} selectedPath={selectedWorktreePath} onSelect={setSelectedWorktreePath} onNewSession={path=>newSession(project.id,path)} onNotice={notify} onError={setError}/>}
-          {features.git&&project&&<GitSidebar key={project.id+':'+project.path+':git'} project={project} enabled={connected&&state.apiVersion>=13} visible={rightSidebarView==='git'&&!rightSidebarCollapsed&&page==='workspace'} supported={state.apiVersion>=18} worktreePath={selectedWorktreePath} onDiff={openDiff} onNotice={notify} onError={setError}/>}
+          {features.git&&project&&<GitSidebar key={project.id+':'+project.path+':git'} project={project} enabled={connected&&state.apiVersion>=13} visible={rightSidebarView==='git'&&hasSessionView&&!focusedWorkspace} supported={state.apiVersion>=18} worktreePath={selectedWorktreePath} onDiff={openDiff} onNotice={notify} onError={setError}/>}
         </div>
+        {state.apiVersion>=43 && <div id="right-sidebar-panel-worktrees" role="tabpanel" aria-labelledby="right-tool-worktrees" className="right-sidebar-panel" hidden={rightSidebarView!=='worktrees'}>
+          <div className="file-project-picker"><select aria-label="Worktree 所属项目" value={projectId} onChange={event=>selectProject(event.target.value)}>{workspaceProjects.map(item=><option key={item.id} value={item.id}>{item.name}</option>)}</select></div>
+          {features.git&&project&&<WorktreeManager key={project.id+':'+project.path} project={project} enabled={connected} visible={rightSidebarView==='worktrees'&&hasSessionView&&!focusedWorkspace} selectedPath={selectedWorktreePath} onSelect={setSelectedWorktreePath} onNewSession={path=>newSession(project.id,path)} onNotice={notify} onError={setError}/>}
+        </div>}
       </div>}
     </ResizableSidebar>
     </>}
     {features.ssh&&sshWindow&&sshWindowReady&&<SshDock unread={unread} state={state} visible connected={connected} sessionId={sshSessionId} onSelect={selectSsh} onClose={()=>void changeSshWindow('dock').catch(reason=>setError(String(reason)))} onMenu={setTreeMenu} onError={setError} connectionEpoch={connectionEpoch} onOpenConnection={openSavedSsh} onStart={startSsh} hasLocal={false} detached onWindow={()=>changeSshWindow('dock')} />}
     {features.files && !sshWindow && project && state.apiVersion >= 16 && filesActivated && <Suspense fallback={null}><FileBrowser key={`${project.id}:${project.path}:${selectedWorktreePath ?? 'main'}`} project={project} worktreePath={selectedWorktreePath} connected={connected} onAttach={enhancedAcp&&acpSession&&session&&!session.owner&&(session.worktreePath??null)===selectedWorktreePath?(path,text)=>{setTab('terminal');attachToAcp(session.id,{type:'file',path,...(text?{text}:{})});}:undefined} treeHost={fileTreeHost} previewHost={filePreviewHost} previewHidden={gitPreview?.projectId === projectId} onDiff={features.git && state.apiVersion >= 18 ? openDiff : undefined} onPreview={openPreview} navigationSupported={state.apiVersion >= 17} onTargetConsumed={consumeFileTarget} target={fileTarget?.projectId === projectId ? fileTarget : null} /></Suspense>}
     {treeMenu && menuItems.length > 0 && <ContextMenu target={treeMenu} items={menuItems} onClose={closeTreeMenu} />}
-    {quickOpen && <QuickSwitcher state={{...state,projects:workspaceProjects,sessions:state.sessions.filter(session=>!session.owner&&!archiveIds.has(session.id))}} canCreate={!manageDisabled} hasProject={!!project} onSelect={chooseTarget} onClose={() => setQuickOpen(false)} returnFocus={opener.current} />}
+    {quickOpen && <QuickSwitcher state={{...state,projects:workspaceProjects,sessions:state.sessions.filter(session=>!session.owner&&!archiveIds.has(session.id))}} canCreate={!manageDisabled} hasProject={!!project} canFocus={hasSessionView} focusMode={focusedWorkspace} onSelect={chooseTarget} onClose={() => setQuickOpen(false)} returnFocus={opener.current} />}
     {pluginSettingsRequest && <PluginSettingsPopover request={pluginSettingsRequest} snapshot={state.extensions} projects={workspaceProjects} currentProjectId={projectId} apiVersion={state.apiVersion} onError={setError} onClose={() => setPluginSettingsRequest(null)} />}
     {shortcutsOpen && <ShortcutsDialog onClose={() => setShortcutsOpen(false)} returnFocus={opener.current} />}
     {artifactPreview && <Suspense fallback={null}><TaskArtifactPreview key={JSON.stringify(artifactPreview.location)} location={artifactPreview.location} returnFocus={artifactPreview.opener} close={() => setArtifactPreview(null)} /></Suspense>}

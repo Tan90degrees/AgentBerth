@@ -7,6 +7,7 @@ const groups: { title: string; items: [string, string][] }[] = [
       ['打开设置', 'Ctrl+,'],
       ['打开键盘快捷键（终端外）', 'Ctrl+/'],
       ['收起或展开侧栏（终端外）', 'Ctrl+B'],
+      ['切换专注模式', 'Ctrl+Shift+M'],
     ],
   },
   {
@@ -14,6 +15,8 @@ const groups: { title: string; items: [string, string][] }[] = [
       ['添加项目目录', 'Ctrl+Shift+O'],
       ['在当前项目新建会话', 'Ctrl+Shift+N'],
       ['循环切换当前项目会话', 'Ctrl+Tab / Ctrl+Shift+Tab'],
+      ['切换前一个 / 后一个已开标签', 'Ctrl+PageUp / Ctrl+PageDown'],
+      ['聚焦项目与会话搜索', 'Ctrl+Shift+L'],
       ['调整条目顺序（聚焦项目或会话）', 'Alt+↑ / Alt+↓'],
       ['打开条目操作菜单（也可右键）', 'Shift+F10'],
     ],
@@ -23,6 +26,7 @@ const groups: { title: string; items: [string, string][] }[] = [
       ['切换到文件视图', 'Ctrl+Shift+E'],
       ['切换到 Git 视图', 'Ctrl+Shift+G'],
       ['提交已暂存的更改（提交框内）', 'Ctrl+Enter'],
+      ['保存排查笔记（编辑框内）', 'Ctrl+S'],
     ],
   },
   {
