@@ -63,16 +63,12 @@
 }
 .session-tab-label strong { font-size: var(--fs-xs); font-weight: 600; }
 .session-tab-label small { font-size: var(--fs-2xs); color: var(--text-secondary); }
-.session-tab-status, .session-tab-unread {
+.session-tab-unread {
   flex: 0 0 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--text-muted);
+  background: var(--primary);
 }
-.session-tab-status[data-status=running] { background: var(--success); }
-.session-tab-status[data-status=stopping] { background: var(--warning); }
-.session-tab-status[data-status=failed] { background: var(--danger); }
-.session-tab-unread { background: var(--primary); }
 .session-tab-close {
   flex: 0 0 23px;
   height: 24px;

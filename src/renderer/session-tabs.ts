@@ -1,5 +1,6 @@
 import type { Session } from '../shared/protocol';
 import { readStored } from './storage';
+import { isLiveSession } from './session-status';
 
 export const sessionTabsKey = 'berth.sessionTabs';
 
@@ -25,10 +26,6 @@ export function loadSessionTabs(): SessionTabState {
     } catch { /* A malformed preference can be rebuilt from the workspace snapshot. */ }
   }
   return { opened: [], dismissed: {} };
-}
-
-export function isLiveSession(session: Session): boolean {
-  return session.latestRun?.status === 'running' || session.latestRun?.status === 'stopping';
 }
 
 export function isTabDismissed(state: SessionTabState, session: Session): boolean {

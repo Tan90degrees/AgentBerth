@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { Dialog } from './Dialog';
 import { readStored, saveStored } from './storage';
-import { isLiveSession } from './session-tabs';
+import { isLiveSession, type SessionStatus } from './session-status';
 import type { GitStatus, GitWorktree, Project, Session } from '../shared/protocol';
 import type { Investigation, InvestigationInspection, InvestigationRepo, InvestigationRequest } from '../shared/investigations';
 import { matchesQuery } from './QuickSwitcher';
@@ -171,11 +171,9 @@ function repoSessions(repo: InvestigationRepo, sessions: Session[], platform: st
     && normalize(session.worktreePath ?? repo.projectPath) === normalize(checkout.path));
 }
 
-function sessionStatus(session: Session) {
+function finishedStatus(session: Session) {
   const status = session.latestRun?.status;
   if (!status) return '未启动';
-  if (status === 'running') return '运行中';
-  if (status === 'stopping') return '正在停止';
   if (status === 'stopped') return '已停止';
   if (status === 'interrupted') return '已中断';
   if (session.latestRun?.error) return '失败';
@@ -184,8 +182,9 @@ function sessionStatus(session: Session) {
   return '已退出';
 }
 
-export function InvestigationWorkbench({ visible, connected, projects, sessions, platform, target, onSession, onNewSession, onGit, onCopyPath, onError }: {
+export function InvestigationWorkbench({ visible, connected, projects, sessions, describe, platform, target, onSession, onNewSession, onGit, onCopyPath, onError }: {
   visible: boolean; connected: boolean; projects: Project[]; sessions: Session[]; platform: string;
+  describe: (session: Session) => SessionStatus;
   target?: { id: string; archived: boolean; nonce: number };
   onSession: (session: Session, repo: InvestigationRepo, task: TaskLink) => void;
   onNewSession: (repo: InvestigationRepo, checkout: InvestigationInspection, task: TaskLink, service: boolean) => void;
@@ -362,9 +361,13 @@ export function InvestigationWorkbench({ visible, connected, projects, sessions,
                 {pending.includes(key) ? <p role="status">正在准备工作区…</p> : !task.archived && <button type="button" className="subtle" disabled={locked || !project} onClick={() => void prepare(task, [repo])}>{repo.error ? '重试准备工作区' : '准备工作区'}</button>}
               </>}
               {matching.length > 0 && <ul className="investigation-sessions">
-                {matching.map(session => <li key={session.id}><button type="button" disabled={locked} onClick={() => onSession(session, repo, task)}>
-                  <span className={'dot' + (isLiveSession(session) ? ' live' : '')}/><span>{session.title}</span><small>{sessionStatus(session)}</small>
-                </button></li>)}
+                {matching.map(session => {
+                  const status = describe(session);
+                  return <li key={session.id}><button type="button" disabled={locked} onClick={() => onSession(session, repo, task)}>
+                    <span className="session-state-dot" data-status={status.kind} aria-hidden="true" />
+                    <span>{session.title}</span><small>{isLiveSession(session) ? status.label : finishedStatus(session)}</small>
+                  </button></li>;
+                })}
               </ul>}
               {repo.checkout && !task.archived && <div className="investigation-actions">
                 <button type="button" className="subtle" disabled={locked || !project} onClick={() => navigate(repo, info => onNewSession(repo, info, task, false))}>新建 CLI 会话</button>
