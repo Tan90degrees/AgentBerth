@@ -1,7 +1,8 @@
 import { realpath } from 'node:fs/promises';
 import type { DaemonServer } from '../daemon/server';
 import { sameDirectory } from '../daemon/history';
-import type { Investigation, InvestigationInspection, InvestigationRepo, InvestigationRequest } from '../shared/investigations';
+import { INVESTIGATION_EXPERIENCE_REFERENCE_LIMIT, type Investigation, type InvestigationInspection, type InvestigationRepo, type InvestigationRequest } from '../shared/investigations';
+import { getExperience, hasExperience, relatedExperience, searchExperience } from './investigation-experience';
 
 type GitHost = ReturnType<DaemonServer['gitCorePort']>;
 
@@ -18,6 +19,14 @@ export function investigationRoutes(host: GitHost) {
     const project = host.store.project(repo.projectId);
     if (!sameDirectory(project.path, repo.projectPath)) throw new Error('项目目录已更换，请恢复原目录后重试');
     return project;
+  }
+
+  function updateNotes(task: Investigation, { notes, expected }: { notes: string; expected: string }) {
+    if (task.notes !== expected && task.notes !== notes) throw new Error('笔记已在其他窗口修改，请刷新后合并');
+    if (task.notes === notes) return;
+    task.notes = notes;
+    task.experienceConfirmed = false;
+    task.experienceUpdatedAt = new Date().toISOString();
   }
 
   function updateRepo(taskId: string, repo: InvestigationRepo): Investigation {
@@ -85,6 +94,8 @@ export function investigationRoutes(host: GitHost) {
 
   return async (request: InvestigationRequest) => {
     if (request.action === 'list') return host.store.investigations();
+    if (request.action === 'searchExperience') return searchExperience(host.store.investigations(), request);
+    if (request.action === 'getExperience') return getExperience(host.store.investigations(), request.taskId);
     if (request.action === 'create') {
       const previous = host.store.investigation(request.taskId);
       if (previous) return previous;
@@ -99,15 +110,40 @@ export function investigationRoutes(host: GitHost) {
     }
 
     const task = taskById(request.taskId);
+    if (request.action === 'get') return task;
+    if (request.action === 'relatedExperience') return relatedExperience(host.store.investigations(), task);
+    if (request.action === 'confirmExperience') {
+      if (task.notes !== request.expectedNotes) throw new Error('笔记已在其他窗口修改，请刷新后确认');
+      if (request.confirmed && !task.notes.trim()) throw new Error('请先保存排查结论');
+      const now = new Date().toISOString();
+      task.experienceCollectedAt ??= now;
+      task.experienceUpdatedAt = now;
+      task.experienceConfirmed = request.confirmed;
+      host.store.saveInvestigation(task);
+      return task;
+    }
+    if (request.action === 'referenceExperience') {
+      if (task.id === request.sourceId) throw new Error('不能引用同一个任务的经验');
+      const references = new Set(task.experienceReferences ?? []);
+      if (request.linked && !references.has(request.sourceId)) {
+        if (!hasExperience(taskById(request.sourceId))) throw new Error('此任务暂无可引用的经验');
+        if (references.size >= INVESTIGATION_EXPERIENCE_REFERENCE_LIMIT) throw new Error('该任务最多可引用 16 条经验');
+        references.add(request.sourceId);
+      } else if (!request.linked) references.delete(request.sourceId);
+      task.experienceReferences = [...references];
+      host.store.saveInvestigation(task);
+      return task;
+    }
     if (request.action === 'archive') {
       if (preparing.has(task.id)) throw new Error('请等待工作区创建完成');
+      if (request.archived && request.draft) updateNotes(task, request.draft);
+      if (task.archived || request.archived) task.experienceCollectedAt ??= new Date().toISOString();
       task.archived = request.archived;
       host.store.saveInvestigation(task);
       return task;
     }
     if (request.action === 'saveNotes') {
-      if (task.notes !== request.expected && task.notes !== request.notes) throw new Error('笔记已在其他窗口修改，请刷新后合并');
-      task.notes = request.notes;
+      updateNotes(task, request);
       host.store.saveInvestigation(task);
       return task;
     }

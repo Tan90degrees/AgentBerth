@@ -42,7 +42,7 @@ import { getWorkspaceState, publishWorkspaceState, useStableCallback, useWorkspa
 
 import { matchesSession, ProjectTree, ResizableSidebar } from './WorkspaceSidebar';
 import { ActivityBar } from './ActivityBar';
-import { INVESTIGATION_API_VERSION, type Investigation, type InvestigationInspection, type InvestigationRepo } from '../shared/investigations';
+import { INVESTIGATION_API_VERSION, INVESTIGATION_EXPERIENCE_API_VERSION, type Investigation, type InvestigationInspection, type InvestigationRepo } from '../shared/investigations';
 import { handleTabKeyDown, nextOpenTab } from './tab-navigation';
 import { SessionTabs, sessionTabId } from './SessionTabs';
 import { dismissSessionTab, isLiveSession as active, isTabDismissed, loadSessionTabs, openSessionTab, reconcileSessionTabs, sessionTabsKey } from './session-tabs';
@@ -766,6 +766,7 @@ export function App({sshWindow=false}: {sshWindow?: boolean}) {
 
       </div> : loading ? <WorkspaceSkeleton /> : <>
         {!sshWindow && investigationsOpened && state.apiVersion >= INVESTIGATION_API_VERSION && <Suspense fallback={page === 'investigations' ? <WorkspaceSkeleton /> : null}><InvestigationWorkbench visible={page === 'investigations'} connected={connected}
+          experienceEnabled={state.apiVersion >= INVESTIGATION_EXPERIENCE_API_VERSION}
           projects={workspaceProjects} sessions={state.sessions} platform={state.platform} target={investigationTarget} onSession={(item,repo,task)=>{
             if (repo.checkout) investigationLinks.current.set(JSON.stringify([repo.projectId, repo.checkout.path]), task);
             selectSession(item.projectId,item.id);

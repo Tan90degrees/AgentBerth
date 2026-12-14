@@ -60,6 +60,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 
 interface LiveTerminal {
   colors:ReturnType<typeof terminalAppearance>|null;
+  investigationValidation?: ReturnType<Store['investigationValidationTarget']>;
   run: Run; pty: TerminalProcess; remote?: { transport: RemoteTerminal | SshTerminal; activity: RemoteActivity }; terminal: Terminal; serialize: SerializeAddon; mouseEncoding: () => string;
   seq: number; committedSeq: number; queuedBytes: number; stopping: boolean; closed: boolean; failure?: string;
   log: RunLog | null;
@@ -743,6 +744,7 @@ export class DaemonServer {
     // OpenCode hooks carry the exact native ID. Do not start another OpenCode
     // process or poll its database just to launch an existing TUI.
     if (trackNative && provider !== 'opencode' && !newPiId) { try { baseline = await this.nativeCandidates(sessionId); } catch (error) { baseline = null; this.logError(error); } }
+    const investigationValidation = this.store.investigationValidationTarget(session, cwd);
     const run = this.store.createRun(sessionId, command, cols, rows, selected.file, remoteOwner !== undefined);
     const terminal = new Terminal({ cols, rows, scrollback: 2000, allowProposedApi: true, windowsPty: session.remote ? undefined : windowsPtyFor(process.platform, release()) });
     terminal.loadAddon(new Unicode11Addon()); terminal.unicode.activeVersion = '11';
@@ -775,7 +777,7 @@ export class DaemonServer {
       this.store.finish(run.id, 'failed', null, String(error), '', 0, cols, rows); this.changed(); throw error;
     }
     this.store.setPid(run.id, child.pid);
-    const live: LiveTerminal = { colors:null, run: this.store.run(run.id), pty: child, remote, terminal, serialize, mouseEncoding, seq: 0, committedSeq: 0, queuedBytes: 0, stopping: false, closed: false, finishing: null, log: run.recordOutput ? new RunLog(this.logs, run.id) : null, output: [], outputBytes: 0, outputTimer: null };
+    const live: LiveTerminal = { colors:null, investigationValidation, run: this.store.run(run.id), pty: child, remote, terminal, serialize, mouseEncoding, seq: 0, committedSeq: 0, queuedBytes: 0, stopping: false, closed: false, finishing: null, log: run.recordOutput ? new RunLog(this.logs, run.id) : null, output: [], outputBytes: 0, outputTimer: null };
     this.live.set(sessionId, live);
     const ptyFailure=(error:unknown)=>{
       if(live.closed||live.stopping||live.failure)return;
@@ -956,7 +958,7 @@ export class DaemonServer {
         try { live.pty.kill(); } catch (error) { this.logError(error); }
       }
       const screen = await this.screen(live, !!live.run.recordOutput);
-      this.store.finish(live.run.id, live.failure ? 'failed' : live.stopping ? 'stopped' : 'exited', exitCode, live.failure??null, screen.snapshot, screen.seq, screen.cols, screen.rows);
+      this.store.finish(live.run.id, live.failure ? 'failed' : live.stopping ? 'stopped' : 'exited', exitCode, live.failure??null, screen.snapshot, screen.seq, screen.cols, screen.rows, live.investigationValidation);
       if (this.live.get(sessionId) === live) this.live.delete(sessionId);
       live.terminal.dispose();
       this.changed();

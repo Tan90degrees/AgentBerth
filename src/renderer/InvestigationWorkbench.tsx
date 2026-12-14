@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { Dialog } from './Dialog';
+import { ExperienceDialog, RelatedExperience, investigationError as message, investigationRpc as rpc } from './InvestigationExperience';
 import { readStored, saveStored } from './storage';
 import { isLiveSession } from './session-tabs';
 import type { GitStatus, GitWorktree, Project, Session } from '../shared/protocol';
@@ -13,8 +14,6 @@ type Source = CreateTask['repos'][number];
 type RepoRead = { info: InvestigationInspection } | { error: string };
 type TaskLink = Pick<Investigation, 'id' | 'title' | 'archived'>;
 
-const rpc = <T,>(params: InvestigationRequest) => window.berth.rpc<T>('investigations', params);
-const message = (reason: unknown) => String(reason).replace(/^Error invoking remote method '[^']+':\s*/, '').replace(/^Error:\s*/, '');
 const selectionKey = 'berth.investigation';
 const notesKey = 'berth.investigationNotesDrafts';
 type NotesDraft = { notes: string; expected: string };
@@ -184,8 +183,8 @@ function sessionStatus(session: Session) {
   return '已退出';
 }
 
-export function InvestigationWorkbench({ visible, connected, projects, sessions, platform, target, onSession, onNewSession, onGit, onCopyPath, onError }: {
-  visible: boolean; connected: boolean; projects: Project[]; sessions: Session[]; platform: string;
+export function InvestigationWorkbench({ visible, connected, experienceEnabled, projects, sessions, platform, target, onSession, onNewSession, onGit, onCopyPath, onError }: {
+  visible: boolean; connected: boolean; experienceEnabled: boolean; projects: Project[]; sessions: Session[]; platform: string;
   target?: { id: string; archived: boolean; nonce: number };
   onSession: (session: Session, repo: InvestigationRepo, task: TaskLink) => void;
   onNewSession: (repo: InvestigationRepo, checkout: InvestigationInspection, task: TaskLink, service: boolean) => void;
@@ -197,12 +196,14 @@ export function InvestigationWorkbench({ visible, connected, projects, sessions,
   const [selectedId, setSelectedId] = useState(() => readStored(selectionKey) ?? '');
   const [archived, setArchived] = useState(false);
   const [query, setQuery] = useState('');
+  const [experienceDialog, setExperienceDialog] = useState<{ taskId?: string; sourceId?: string; opener: HTMLElement }>();
   useEffect(() => {
     if (!target) return;
     setSelectedId(target.id);
     saveStored(selectionKey, target.id);
     setArchived(tasks?.find(item => item.id === target.id)?.archived ?? target.archived);
     setQuery('');
+    setExperienceDialog(undefined);
   }, [target]);
   const [creating, setCreating] = useState(false);
   const [reads, setReads] = useState<Record<string, RepoRead>>({});
@@ -297,11 +298,34 @@ export function InvestigationWorkbench({ visible, connected, projects, sessions,
 
   const locked = acting || !connected;
   const draft = task ? drafts[task.id] : undefined;
+  const dirty = !!(task && draft && draft.notes !== task.notes);
+  const noteConflict = dirty && draft?.expected !== task?.notes;
+  function clearDraft(taskId: string, saved: NotesDraft) {
+    setDrafts(previous => {
+      if (previous[taskId] !== saved) return previous;
+      const next = { ...previous }; delete next[taskId]; return next;
+    });
+  }
+  function showExperienceSource(id: string) {
+    if (locked) return;
+    const from = currentView.current.taskId;
+    void run(async () => {
+      const source = await rpc<Investigation>({ action: 'get', taskId: id });
+      if (!currentView.current.visible || currentView.current.taskId !== from) return;
+      update(source);
+      choose(source.id);
+      setArchived(source.archived);
+      setQuery('');
+      setExperienceDialog(undefined);
+    });
+  }
   useEffect(() => saveStored(notesKey, JSON.stringify(drafts)), [drafts]);
 
   return <section className="investigations" hidden={!visible} aria-label="排查任务">
     <header className="investigation-heading">
       <h2>排查任务</h2>
+      {experienceEnabled && <button type="button" className="subtle" disabled={!connected || acting}
+        onClick={event => setExperienceDialog({ taskId: task?.id, opener: event.currentTarget })}>排查经验</button>}
       <button type="button" className="primary" disabled={!connected} onClick={event => { opener.current = event.currentTarget; setCreating(true); }}>＋ 新建排查任务</button>
     </header>
     {!connected && <p role="status" className="investigation-feedback">后台未连接</p>}
@@ -328,14 +352,21 @@ export function InvestigationWorkbench({ visible, connected, projects, sessions,
         <header className="investigation-detail-heading">
           <h3>{task.title}</h3>
           <button type="button" className="subtle" disabled={locked || listLoading} onClick={() => setRefreshKey(value => value + 1)}>刷新</button>
-          <button type="button" className="subtle" disabled={locked || pending.some(key => key.startsWith(task.id))} onClick={() => {
+          <button type="button" className="subtle" disabled={locked || pending.some(key => key.startsWith(task.id))
+            || (experienceEnabled && !task.archived && noteConflict)} onClick={() => {
             if (!task.archived) {
               const count = task.repos.flatMap(repo => repoSessions(repo, sessions, platform)).filter(isLiveSession).length;
-              if (!window.confirm(count
-                ? '仍有 ' + count + ' 个运行中的会话。归档会保留会话、工作区和未提交改动。确认归档？'
-                : '归档会保留会话、工作区和未提交改动。确认归档？')) return;
+              const capture = experienceEnabled ? '已保存的笔记和验证结果会沉淀为排查经验。' : '';
+              const save = experienceEnabled && dirty ? '归档也会保存当前笔记。' : '';
+              const running = count ? `仍有 ${count} 个运行中的会话。` : '';
+              if (!window.confirm(running + '归档会保留会话、工作区和未提交改动。' + save + capture + '确认归档？')) return;
             }
-            void run(async () => { update(await rpc<Investigation>({ action: 'archive', taskId: task.id, archived: !task.archived })); });
+            const saveOnArchive = experienceEnabled && !task.archived && dirty ? draft : undefined;
+            void run(async () => {
+              update(await rpc<Investigation>({ action: 'archive', taskId: task.id, archived: !task.archived,
+                ...(saveOnArchive ? { draft: saveOnArchive } : {}) }));
+              if (saveOnArchive) clearDraft(task.id, saveOnArchive);
+            });
           }}>{task.archived ? '重新打开任务' : '归档任务'}</button>
         </header>
         <div className="investigation-repos">
@@ -373,15 +404,17 @@ export function InvestigationWorkbench({ visible, connected, projects, sessions,
             </section>;
           })}
         </div>
+        {experienceEnabled && visible && <RelatedExperience key={task.id} task={task} connected={connected} refreshKey={refreshKey}
+          onBrowse={(sourceId, opener) => setExperienceDialog({ taskId: task.id, sourceId, opener })}
+          onSource={showExperienceSource} onUnlink={sourceId => {
+            if (!locked) void run(async () => { update(await rpc<Investigation>({ action: 'referenceExperience', taskId: task.id, sourceId, linked: false })); });
+          }}/>}
         <form className="investigation-notes" onSubmit={event => {
           event.preventDefault();
-          if (locked || !draft || draft.notes === task.notes || draft.expected !== task.notes) return;
+          if (locked || !draft || !dirty || noteConflict) return;
           void run(async () => {
             update(await rpc<Investigation>({ action: 'saveNotes', taskId: task.id, ...draft }));
-            setDrafts(previous => {
-              if (previous[task.id] !== draft) return previous;
-              const next = { ...previous }; delete next[task.id]; return next;
-            });
+            clearDraft(task.id, draft);
           });
         }}>
           <label>排查笔记<textarea rows={4} maxLength={4000} readOnly={acting} onKeyDown={event => {
@@ -396,11 +429,23 @@ export function InvestigationWorkbench({ visible, connected, projects, sessions,
             <button type="button" className="text-button" onClick={() => setDrafts(previous => ({ ...previous, [task.id]: { notes: task.notes, expected: task.notes } }))}>使用已保存笔记</button>
             <button type="button" className="text-button" onClick={() => setDrafts(previous => ({ ...previous, [task.id]: { notes: draft.notes, expected: task.notes } }))}>保留我的编辑</button>
           </div>}
-          <button type="submit" className="subtle" disabled={locked || !draft || draft.notes === task.notes || draft.expected !== task.notes} title="保存笔记 · Ctrl+S">保存笔记</button>
+          <div className="investigation-actions">
+            <button type="submit" className="subtle" disabled={locked || !dirty || noteConflict} title="保存笔记 · Ctrl+S">保存笔记</button>
+            {experienceEnabled && <button type="button" className="text-button" disabled={locked || dirty || !task.notes.trim()}
+              onClick={() => void run(async () => { update(await rpc<Investigation>({ action: 'confirmExperience', taskId: task.id,
+                confirmed: !task.experienceConfirmed, expectedNotes: task.notes })); })}>
+              {task.experienceConfirmed ? '撤回结论确认' : '将笔记标为已确认'}
+            </button>}
+          </div>
         </form>
       </article> : <div className="investigation-detail investigation-empty">{archived ? '归档的任务可以重新打开' : '新建任务后，可从这里切换仓库和会话'}</div>}
     </div>
     {visible && creating && createPortal(<CreateInvestigation projects={projects} connected={connected} opener={opener.current} onClose={() => setCreating(false)}
       onCreated={task => { update(task); choose(task.id); setArchived(false); setCreating(false); void prepare(task, task.repos.filter(repo => !repo.checkout)); }}/>, document.body)}
+    {visible && experienceEnabled && experienceDialog && createPortal(<ExperienceDialog connected={connected}
+      target={tasks?.find(item => item.id === experienceDialog.taskId)} initialEntry={experienceDialog.sourceId}
+      projects={[...new Map([...(tasks ?? []).flatMap(item => item.repos.map(repo => ({ id: repo.projectId, name: repo.projectName }))), ...projects]
+        .map(item => [item.id, item])).values()]} opener={experienceDialog.opener}
+      onSource={showExperienceSource} onUpdated={update} onClose={() => setExperienceDialog(undefined)}/>, document.body)}
   </section>;
 }

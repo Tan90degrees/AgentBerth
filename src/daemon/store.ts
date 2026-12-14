@@ -12,6 +12,9 @@ import { API_VERSION, DEFAULT_SETTINGS, settingsSchema, agentDefinitionSchema, i
 import { restartPlanSchema, type RestartEntry } from './recovery';
 import type {ManagedSessions,SessionOwner} from '../shared/protocol';
 import type { AcpEvent, AcpTerminal } from '../shared/acp';
+import { sameDirectory } from './history';
+
+interface InvestigationValidationTarget { taskId: string; projectId: string; title: string }
 
 const emptyHistory = (): History => ({ messages: [], warnings: [], path: null, nativeSessionId: null });
 
@@ -125,6 +128,13 @@ export class Store {
   saveInvestigation(task: Investigation): void {
     this.db.prepare('INSERT INTO investigations (id, value) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET value=excluded.value')
       .run(task.id, JSON.stringify(task));
+  }
+
+  investigationValidationTarget(session: Session, cwd: string): InvestigationValidationTarget | undefined {
+    if (!session.service || session.remote || session.owner) return;
+    const task = this.investigations().find(item => !item.archived
+      && item.repos.some(repo => repo.projectId === session.projectId && repo.checkout && sameDirectory(repo.checkout.path, cwd)));
+    return task && { taskId: task.id, projectId: session.projectId, title: session.title };
   }
 
   sshConnections(): SshConnection[] {
@@ -575,13 +585,30 @@ export class Store {
   setPid(id: string, pid: number): void { this.db.prepare('UPDATE runs SET pid = ? WHERE id = ?').run(pid, id); }
   stopping(id: string): void { this.db.prepare("UPDATE runs SET status = 'stopping' WHERE id = ?").run(id); }
   running(id: string): void { this.db.prepare("UPDATE runs SET status = 'running' WHERE id = ?").run(id); }
-  finish(id: string, status: Run['status'], exitCode: number | null, error: string | null, snapshot: string, seq: number, cols: number, rows: number): void {
+  finish(id: string, status: Run['status'], exitCode: number | null, error: string | null, snapshot: string, seq: number, cols: number, rows: number,
+    validationTarget?: InvestigationValidationTarget): void {
     if (!this.run(id).recordOutput) snapshot = '';
     // Native PTY exit callbacks can omit the code or report a non-finite value
     // during Windows shutdown. Preserve unknown as NULL, rather than rejecting
     // the completion write and leaving the terminal permanently live.
     const safeExitCode = typeof exitCode === 'number' && Number.isSafeInteger(exitCode) ? exitCode : null;
-    this.db.prepare('UPDATE runs SET status = ?, endedAt = ?, exitCode = ?, error = ?, snapshot = ?, seq = ?, cols = ?, rows = ? WHERE id = ?').run(status, new Date().toISOString(), safeExitCode, error, snapshot, seq, cols, rows, id);
+    const endedAt = new Date().toISOString();
+    const finishRun = () => this.db.prepare('UPDATE runs SET status = ?, endedAt = ?, exitCode = ?, error = ?, snapshot = ?, seq = ?, cols = ?, rows = ? WHERE id = ?')
+      .run(status, endedAt, safeExitCode, error, snapshot, seq, cols, rows, id);
+    const task = validationTarget && status === 'exited' && safeExitCode !== null ? this.investigation(validationTarget.taskId) : undefined;
+    if (!validationTarget || !task || safeExitCode === null || task.validationResults?.some(result => result.runId === id)) {
+      finishRun();
+      return;
+    }
+    this.transaction(() => {
+      finishRun();
+      task.validationResults = [
+        { runId: id, projectId: validationTarget.projectId, title: validationTarget.title, endedAt, exitCode: safeExitCode },
+        ...(task.validationResults ?? []),
+      ].slice(0, 12);
+      task.experienceUpdatedAt = endedAt;
+      this.saveInvestigation(task);
+    });
   }
   savedScreen(id: string): { snapshot: string; seq: number; cols: number; rows: number } {
     return this.db.prepare('SELECT snapshot, seq, cols, rows FROM runs WHERE id = ?').get(id) as unknown as { snapshot: string; seq: number; cols: number; rows: number };

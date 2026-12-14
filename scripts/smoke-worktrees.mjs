@@ -156,6 +156,7 @@ async function checkInvestigations(page, { folder, root, project, session, run }
   await detail().getByLabel('排查笔记').fill('Needs follow-up');
   await detail().getByLabel('排查笔记').press('Control+s');
   await until(async () => (await rpc('investigations', { action: 'list' })).some(item => item.id === task.id && item.notes === 'Needs follow-up'), 'saved task notes');
+  await detail().getByLabel('排查笔记').fill('缓存误命中，重查索引配置。');
   const confirm = page.waitForEvent('dialog');
   const archive = detail().getByRole('button', { name: '归档任务', exact: true }).click();
   const dialog = await confirm;
@@ -165,11 +166,32 @@ async function checkInvestigations(page, { folder, root, project, session, run }
   await detail().waitFor({ state: 'hidden' });
   await board().getByRole('button', { name: '已归档', exact: true }).click();
   await detail().getByRole('button', { name: '重新打开任务', exact: true }).waitFor();
+  await board().getByRole('button', { name: '排查经验', exact: true }).click();
+  const experience = page.getByRole('dialog', { name: '排查经验', exact: true });
+  await experience.getByRole('textbox', { name: '搜索经验' }).fill('缓存误命中');
+  await experience.getByRole('button', { name: /Inspect memory.*待验证线索/ }).click();
+  await experience.getByText('缓存误命中，重查索引配置。', { exact: true }).waitFor();
+  await experience.getByText('失败 · 退出码 7', { exact: true }).waitFor();
+  await experience.getByRole('button', { name: '查看来源任务', exact: true }).click();
+  await experience.waitFor({ state: 'hidden' });
+  await detail().getByRole('button', { name: '将笔记标为已确认', exact: true }).click();
+  await detail().getByRole('button', { name: '撤回结论确认', exact: true }).waitFor();
+  await board().getByRole('button', { name: '＋ 新建排查任务', exact: true }).click();
+  await form.getByLabel('任务名称').fill('Inspect memory again');
+  await form.getByLabel('添加仓库').selectOption(project.id);
+  await form.getByRole('button', { name: '创建排查任务', exact: true }).click();
+  await form.waitFor({ state: 'hidden' });
+  const related = board().getByRole('region', { name: '可复用的排查经验', exact: true });
+  await related.getByRole('button', { name: 'Inspect memory', exact: true }).click();
+  await experience.getByRole('button', { name: '引用到当前任务', exact: true }).click();
+  await experience.getByRole('button', { name: '移除引用', exact: true }).waitFor();
+  await experience.getByRole('button', { name: '关闭对话框', exact: true }).click();
+  await related.getByRole('heading', { name: '已引用经验', exact: true }).waitFor();
   assert.equal(await readFile(path.join(checkout, 'base.txt'), 'utf8'), 'task modification');
   const latest = (await rpc('state', {})).sessions.find(item => item.id === session.id).latestRun;
   assert.equal(latest.id, run.id);
   assert.equal(latest.status, 'running');
-  console.log('Investigation smoke: two repositories, live CLI reattachment, isolated Git changes, validation result and archive passed');
+  console.log('Investigation smoke: two repositories, live CLI, isolated Git changes, validation, archive, experience search and reuse passed');
 }
 
 if(process.argv[1]&&fileURLToPath(import.meta.url)===path.resolve(process.argv[1])){
