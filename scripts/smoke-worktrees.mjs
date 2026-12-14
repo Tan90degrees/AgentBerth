@@ -128,7 +128,7 @@ async function checkInvestigations(page, { folder, root, project, session, run }
   await page.waitForFunction(id => document.querySelector('.workbench-header')?.getAttribute('data-session-id') === id, id);
 
   await open();
-  await codeRepo().getByRole('button', { name: /Isolation CLI.*运行中/ }).click();
+  await codeRepo().getByRole('button', { name: /Isolation CLI.*终端在线/ }).click();
   await page.waitForFunction(id => document.querySelector('.workbench-header')?.getAttribute('data-session-id') === id, id);
   assert.equal((await rpc('state', {})).sessions.find(item => item.id === id).latestRun.id, terminal.latestRun.id);
   await writeFile(path.join(checkout, 'base.txt'), 'task modification');

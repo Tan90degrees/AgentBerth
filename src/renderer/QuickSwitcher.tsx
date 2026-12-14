@@ -1,8 +1,8 @@
 import { Fragment, useEffect, useMemo, useState, type ReactNode } from 'react';
-import type { State } from '../shared/protocol';
-import { agentLabels, statusNames } from './labels';
+import type { Session, State } from '../shared/protocol';
+import { agentLabels } from './labels';
 import { Dialog } from './Dialog';
-import { isLiveSession } from './session-tabs';
+import { isLiveSession, type SessionStatus } from './session-status';
 import { INVESTIGATION_API_VERSION } from '../shared/investigations';
 
 export function matchesQuery(text: string, query: string): boolean {
@@ -76,8 +76,8 @@ function Highlight({ text, query }: { text: string; query: string }) {
 type Candidate = { target: SwitchTarget; score: number; recentRank: number };
 type Result = { target: SwitchTarget; group?: string };
 
-export function QuickSwitcher({ state, canCreate, hasProject, canFocus, focusMode, onSelect, onClose, returnFocus }: {
-  state: State; canCreate: boolean; hasProject: boolean; canFocus?: boolean; focusMode?: boolean; onSelect: (target: SwitchTarget) => void; onClose: () => void; returnFocus: HTMLElement | null;
+export function QuickSwitcher({ state, connected, describe, canCreate, hasProject, canFocus, focusMode, onSelect, onClose, returnFocus }: {
+  state: State; connected: boolean; describe: (session: Session) => SessionStatus; canCreate: boolean; hasProject: boolean; canFocus?: boolean; focusMode?: boolean; onSelect: (target: SwitchTarget) => void; onClose: () => void; returnFocus: HTMLElement | null;
 }) {
   const [query, setQuery] = useState('');
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -98,8 +98,8 @@ export function QuickSwitcher({ state, canCreate, hasProject, canFocus, focusMod
       ...(canFocus ? [{ kind: 'action' as const, id: 'focus', label: focusMode ? '退出专注模式' : '进入专注模式', detail: '临时收起侧栏 · Ctrl+Shift+M', action: 'focus' as const }] : []),
     ] : []),
     ...state.projects.map(project => ({ kind: 'project' as const, id: 'project:' + project.id, label: project.name, detail: project.path, projectId: project.id })),
-    ...state.sessions.map(session => ({ kind: 'session' as const, id: 'session:' + session.id, label: session.title, detail: `${byProject.get(session.projectId)?.name ?? ''} · ${agentNames[session.agent]} · ${statusNames[session.latestRun?.status ?? ''] ?? '待启动'}`, projectId: session.projectId, sessionId: session.id })),
-  ], [state.projects, state.sessions, agentNames, canCreate, hasProject, byProject, state.apiVersion, canFocus, focusMode]);
+    ...state.sessions.map(session => ({ kind: 'session' as const, id: 'session:' + session.id, label: session.title, detail: `${byProject.get(session.projectId)?.name ?? ''} · ${agentNames[session.agent]} · ${describe(session).label}`, projectId: session.projectId, sessionId: session.id })),
+  ], [state.projects, state.sessions, agentNames, canCreate, hasProject, byProject, state.apiVersion, canFocus, focusMode, describe]);
 
   const { results, total } = useMemo(() => {
     const candidates: Candidate[] = [];
@@ -129,7 +129,7 @@ export function QuickSwitcher({ state, canCreate, hasProject, canFocus, focusMod
     const runningIds = new Set(running.map(item => item.target.id));
     const groups: [string, Candidate[]][] = [
       ['最近使用', recentItems],
-      ['运行中', running],
+      [connected ? '在线会话' : '上次在线', running],
       ['操作', available.filter(item => item.target.kind === 'action')],
       ['项目', available.filter(item => item.target.kind === 'project')],
       ['会话', available.filter(item => item.target.kind === 'session' && !runningIds.has(item.target.id))],
@@ -141,7 +141,7 @@ export function QuickSwitcher({ state, canCreate, hasProject, canFocus, focusMod
       slice.forEach((item, offset) => grouped.push({ target: item.target, group: offset === 0 ? label : undefined }));
     }
     return { results: grouped, total: candidates.length };
-  }, [targets, query, recent, byProject, bySession]);
+  }, [targets, query, recent, byProject, bySession, connected]);
 
   const groupedView = !query.trim(); // group headings already carry the type, so per-row badges would repeat them
   const selected = results.length ? Math.max(0, results.findIndex(entry => entry.target.id === selectedId)) : -1;

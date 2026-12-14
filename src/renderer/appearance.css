@@ -71,7 +71,6 @@ input:hover, select:hover, textarea:hover { border-color: var(--text-muted); }
 .session-header { background: var(--bg); }
 .session-header h2 { font-size:var(--fs-sm); font-weight: 500; }
 .badge { background: var(--surface-muted); border-color: transparent; color: var(--text-muted); border-radius: 5px; }
-.live-badge { color: var(--success); background: var(--success-soft); }
 .agent-label { color: var(--text-muted); }
 .tabs { border-bottom-color: var(--border); }
 .tabs > button { border-radius: 0; color: var(--text-muted); font-size: var(--fs-xs); }

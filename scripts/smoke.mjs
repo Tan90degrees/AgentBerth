@@ -422,9 +422,9 @@ try {
     const second = await rpc('createSession', { projectId: secondProject.id, title: 'Cross-project CLI', agent: 'shell' });
     const secondRun = await rpc('start', { sessionId: second.id, cols: 90, rows: 24 });
     const openTabs = page.getByRole('tablist', { name: '已打开会话', exact: true });
-    const mainTab = openTabs.getByRole('tab', { name: /^后台驻留验证 · AgentBerth 易用性 · 运行中/ });
-    const secondTab = openTabs.getByRole('tab', { name: /^Cross-project CLI · Second workspace · 运行中/ });
-    const picker = page.getByRole('combobox', { name: '所有打开或在后台运行的会话', exact: true });
+    const mainTab = openTabs.getByRole('tab', { name: /^后台驻留验证 · AgentBerth 易用性 · 终端在线/ });
+    const secondTab = openTabs.getByRole('tab', { name: /^Cross-project CLI · Second workspace · 终端在线/ });
+    const picker = page.getByRole('combobox', { name: '已打开和已收起的会话', exact: true });
     const current = tab => tab.and(page.locator('[aria-selected="true"]'));
     await secondTab.waitFor();
     await page.getByLabel('搜索项目和会话', { exact: true }).fill('missing sidebar result');
@@ -436,7 +436,7 @@ try {
     await page.keyboard.press('Delete');
     await current(mainTab).waitFor();
     await secondTab.waitFor({ state: 'detached' });
-    await picker.locator('optgroup[label="后台运行"] option').filter({ hasText: 'Cross-project CLI' }).waitFor({ state: 'attached' });
+    await picker.locator('optgroup[label="已收起"] option').filter({ hasText: 'Cross-project CLI' }).waitFor({ state: 'attached' });
     await page.reload();
     await current(mainTab).waitFor();
     assert.equal(await secondTab.count(), 0, 'A dismissed run must stay in the background after reload');

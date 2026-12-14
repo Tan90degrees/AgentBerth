@@ -336,11 +336,12 @@ h2 {
   border-radius: 4px;
   white-space: nowrap
 }
-.live-badge {
+.badge[data-status="running"], .badge[data-status="working"] {
   background: var(--success-soft);
   border-color: var(--success-border);
   color: var(--success)
 }
+.badge[data-status="waiting"], .badge[data-status="stopping"] { color: var(--warning); }
 .agent-label {
   font-size: var(--fs-2xs);
   color: var(--text-muted)
@@ -1315,10 +1316,6 @@ textarea:focus-visible {
 .session-item.selected {
   background: var(--selected);
   color: var(--text)
-}
-.session-item .dot {
-  width: 5px;
-  height: 5px
 }
 .session-title {
   flex: 1;
@@ -2756,11 +2753,27 @@ textarea:focus-visible {
 .status-summary{display:inline-flex;align-items:center;gap:7px;padding:5px 9px;border:1px solid var(--border);border-radius:var(--radius-pill);color:var(--text-secondary);background:var(--surface);font-size:var(--fs-xs);font-variant-numeric:tabular-nums}
 .status-summary:hover,.status-summary.selected{background:var(--selected);color:var(--text)}
 .status-summary svg{opacity:.7}
-.status-summary .status-label{color:var(--text-muted)}
-.status-popover{position:absolute;top:58px;right:31px;z-index:8;min-width:240px;padding:14px 16px;border:1px solid var(--border);border-radius:var(--radius-lg);background:var(--panel);box-shadow:0 8px 30px var(--shadow-color);display:flex;flex-direction:column;gap:10px}
+.status-popover{position:absolute;top:calc(100% + 4px);right:12px;z-index:8;width:min(340px,calc(100% - 24px));max-height:62vh;overflow:auto;padding:12px;border:1px solid var(--border);border-radius:var(--radius-lg);background:var(--panel);box-shadow:0 8px 30px var(--shadow-color);display:flex;flex-direction:column;gap:10px}
 .status-popover[hidden]{display:none}
+.status-popover h2{margin:0;font-size:var(--fs-sm);font-weight:600}
+.status-session-list{list-style:none;margin:0;padding:0;min-height:0;max-height:36vh;overflow:auto;scrollbar-gutter:stable}
+.status-session{width:100%;min-height:40px;display:flex;align-items:center;gap:8px;text-align:start;padding:5px 7px;border:0;border-radius:6px;background:transparent;color:var(--text)}
+.status-session:hover,.status-session:focus-visible{background:var(--surface-muted)}
+.status-session-name{display:grid;flex:1;min-width:0}
+.status-session-name strong,.status-session-name small{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.status-session-name strong{font-size:var(--fs-xs)}
+.status-session small,.status-session-empty{color:var(--text-secondary);font-size:var(--fs-2xs)}
+.status-session-empty{margin:0}
+.status-capacity{display:grid;gap:6px;padding-top:8px;border-top:1px solid var(--border)}
+.status-settings{align-self:flex-end}
+.session-state-dot{width:6px;height:6px;flex:0 0 6px;display:inline-block;border-radius:50%;background:var(--text-muted)}
+.session-state-dot:is([data-status=running],[data-status=working]){background:var(--success)}
+.session-state-dot:is([data-status=waiting],[data-status=stopping]){background:var(--warning)}
+.session-state-dot:is([data-status=failed],[data-status=error]){background:var(--danger)}
 .status-detail{display:flex;align-items:center;justify-content:space-between;gap:16px;font-size:var(--fs-xs);color:var(--text-muted)}
 .status-detail strong{color:var(--text);font-weight:500;font-variant-numeric:tabular-nums}
+.status-current-resource:not(:has(.resource-usage)){display:none}
+.status-popover .status-current-resource .resource-usage{display:inline-flex}
 .action-progress{position:absolute;top:0;left:0;right:0;height:2px;overflow:hidden;z-index:9}
 .action-progress::after{content:'';position:absolute;width:35%;height:100%;background:var(--focus);animation:berth-progress 1.1s var(--ease-out) infinite}
 @keyframes berth-progress{from{transform:translateX(-100%)}to{transform:translateX(390%)}}
@@ -2871,7 +2884,7 @@ textarea:focus-visible {
 .workbench-header .git-branch{flex:0 1 auto;min-width:28px;max-width:200px;overflow:hidden}
 .workbench-header .git-branch>span{min-width:0;overflow:hidden;text-overflow:ellipsis}
 .workbench-output-indicator{width:6px;height:6px;flex:0 0 6px;border-radius:50%;background:var(--success)}
-@container workbench-header (max-width:700px){.workbench-header .workbench-control-label,.workbench-header .status-label{display:none}.workbench-header .topbar-status{gap:4px}.workbench-header .git-branch{max-width:110px}.workbench-header .git-branch>small{display:none}}
+@container workbench-header (max-width:700px){.workbench-header .workbench-control-label{display:none}.workbench-header .topbar-status{gap:4px}.workbench-header .git-branch{max-width:110px}.workbench-header .git-branch>small{display:none}}
 @container workbench-header (max-width:360px){.workbench-header .git-branch{max-width:70px}.workbench-header .workbench-control{padding-inline:5px;gap:4px}}
 
 /* Toolbars respond to the space between open sidebars, including UI scaling. */
