@@ -84,6 +84,7 @@ Windows 首次构建 `node-pty` 需要：
 
 1. Python 3。
 2. Visual Studio 2022 Build Tools 的“使用 C++ 的桌面开发”工作负载、Windows SDK，以及相应 MSVC Spectre 库。
+3. 可从 `PATH` 调用的 Git，用于编译前应用锁定版本的 ConPTY 并发退出修复。
 
 Linux 需要 `python3`、`make`、C++ 编译器、桌面环境和 Electron 所需系统库。自动桌面测试需 `xvfb`。
 
