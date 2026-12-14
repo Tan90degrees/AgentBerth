@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import os from 'node:os';
 import { electronExecutable, installationEnvironment } from '../scripts/electron-runtime.mjs';
@@ -76,7 +77,7 @@ function setupFixture(t) {
   mkdirSync(path.join(project, 'scripts'), { recursive: true });
   mkdirSync(directory, { recursive: true });
   mkdirSync(path.join(rebuild, 'lib'), { recursive: true });
-  for (const name of ['setup.mjs', 'electron-runtime.mjs', 'conpty-runtime.mjs']) {
+  for (const name of ['setup.mjs', 'electron-runtime.mjs', 'conpty-runtime.mjs', 'node-pty-conpty.patch']) {
     copyFileSync(new URL(`../scripts/${name}`, import.meta.url), path.join(project, 'scripts', name));
   }
   writeFileSync(path.join(directory, 'package.json'), JSON.stringify({ version: installation.version }));
@@ -94,13 +95,24 @@ function setupFixture(t) {
   writeFileSync(path.join(rebuild, 'lib/main.js'), '');
   writeFileSync(path.join(rebuild, 'lib/cli.js'), `
     const assert = require('node:assert/strict');
-    assert.deepEqual(process.argv.slice(2), ['-f', '-o', 'node-pty', '-v', '44.7.0']);
-    require('node:fs').appendFileSync(process.env.SETUP_TRACE, 'rebuild\\n');
+    const fs = require('node:fs');
+    const flags = ['-f', '-o', 'node-pty', '-v', '44.7.0'];
+    if (process.platform === 'win32') {
+      flags.push('--build-from-source');
+      assert.match(fs.readFileSync('node_modules/node-pty/src/win/conpty.cc', 'utf8'), /std::mutex g_ptyHandlesMutex/);
+    }
+    assert.deepEqual(process.argv.slice(2), flags);
+    fs.appendFileSync(process.env.SETUP_TRACE, 'rebuild\\n');
   `);
   const ptyDirectory=path.join(project,'node_modules/node-pty');
   const runtime=path.join(ptyDirectory,'third_party/conpty/1.23.251008001/win10-'+process.arch);
   mkdirSync(runtime,{recursive:true});
   writeFileSync(path.join(ptyDirectory,'package.json'),'{}');
+  if (process.platform === 'win32') {
+    const dependency = path.dirname(createRequire(import.meta.url).resolve('node-pty/package.json'));
+    mkdirSync(path.join(ptyDirectory,'src/win'), { recursive: true });
+    copyFileSync(path.join(dependency,'src/win/conpty.cc'),path.join(ptyDirectory,'src/win/conpty.cc'));
+  }
   for(const name of ['conpty.dll','OpenConsole.exe'])writeFileSync(path.join(runtime,name),'fixture-'+name);
   const trace = path.join(project, 'trace.txt');
   const run = fail => {
