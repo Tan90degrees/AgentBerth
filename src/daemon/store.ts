@@ -130,6 +130,14 @@ export class Store {
       .run(task.id, JSON.stringify(task));
   }
 
+  saveInvestigationClone(task: Investigation, repo: Investigation['repos'][number]): void {
+    this.transaction(() => {
+      const project = this.createProject(repo.projectName, repo.projectPath, repo.projectId);
+      if (project.id !== repo.projectId) throw new Error('克隆目录已登记为其他项目');
+      this.saveInvestigation(task);
+    });
+  }
+
   investigationValidationTarget(session: Session, cwd: string): InvestigationValidationTarget | undefined {
     if (!session.service || session.remote || session.owner) return;
     const task = this.investigations().find(item => !item.archived
@@ -181,12 +189,11 @@ export class Store {
     return row as unknown as Project;
   }
 
-  createProject(name: string, canonicalPath: string): Project {
+  createProject(name: string, canonicalPath: string, id: string = randomUUID()): Project {
     const key = process.platform === 'win32' ? canonicalPath.toLowerCase() : canonicalPath;
     const existing = this.db.prepare('SELECT id FROM projects WHERE pathKey = ?').get(key);
     if (existing) return this.project(String(existing.id));
     if (Number(this.db.prepare('SELECT COUNT(*) AS count FROM projects').get()!.count) >= 200) throw new Error('最多管理 200 个项目');
-    const id = randomUUID();
     this.db.prepare('INSERT INTO projects VALUES (?, ?, ?, ?, ?)').run(id, name, canonicalPath, key, new Date().toISOString());
     return this.project(id);
   }

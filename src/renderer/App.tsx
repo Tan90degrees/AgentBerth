@@ -42,7 +42,7 @@ import { getWorkspaceState, publishWorkspaceState, useStableCallback, useWorkspa
 
 import { matchesSession, ProjectTree, ResizableSidebar } from './WorkspaceSidebar';
 import { ActivityBar } from './ActivityBar';
-import { INVESTIGATION_API_VERSION, INVESTIGATION_EXPERIENCE_API_VERSION, type Investigation, type InvestigationInspection, type InvestigationRepo } from '../shared/investigations';
+import { INVESTIGATION_API_VERSION, INVESTIGATION_CLONE_API_VERSION, INVESTIGATION_EXPERIENCE_API_VERSION, type Investigation, type InvestigationInspection, type InvestigationRepo } from '../shared/investigations';
 import { handleTabKeyDown, nextOpenTab } from './tab-navigation';
 import { SessionTabs, sessionTabId } from './SessionTabs';
 import { dismissSessionTab, isLiveSession as active, isTabDismissed, loadSessionTabs, openSessionTab, reconcileSessionTabs, sessionTabsKey } from './session-tabs';
@@ -742,7 +742,15 @@ export function App({sshWindow=false}: {sshWindow?: boolean}) {
     <main className={extensionView&&page==='workspace'?'main extension-active':'main'}>
       {(busy || Object.keys(pendingActions).length > 0) && <div className="action-progress" role="progressbar" aria-label="正在处理" />}
       <header className="topbar workbench-header" ref={workbenchHeader} tabIndex={-1} data-session-id={hasSessionView?session?.id:undefined} aria-label="工作区信息">
-        <div className="workbench-identity">{page==='workspace'&&extensionView&&selectedExtension?<h1>{selectedExtension.manifest.views.find(v=>v.id===extensionView.viewId)?.title}</h1>:page==='workspace'&&project?<><h1 className="project-name" title={project.name+'\n'+(selectedWorktreePath??project.path)}>{project.name}</h1><span className="workbench-separator" aria-hidden="true">/</span><h2 className="workbench-session-title" title={session?session.title+' · '+(session.service?'服务终端':agentNames[session.agent]):undefined}>{tab==='preview'?'文件预览':session?.title??'项目工作区'}</h2>{session&&tab!=='preview'&&<span className={`badge ${active(session)?'live-badge':''}`}>{statusNames[session.latestRun?.status??'']??'待启动'}</span>}</>:<span className="workbench-page-title">AgentBerth</span>}</div>
+        <div className="workbench-identity">{page==='workspace'&&extensionView&&selectedExtension?<h1>{selectedExtension.manifest.views.find(v=>v.id===extensionView.viewId)?.title}</h1>:page==='workspace'&&project?<>
+          <h1 className="project-name" title={project.name+'\n'+(selectedWorktreePath??project.path)}>{project.name}</h1>
+          <span className="workbench-separator" aria-hidden="true">/</span>
+          <div className="workbench-session-identity">
+            {session && tab !== 'preview' && <span className="session-tab-status" data-status={session.latestRun?.status} role="img"
+              aria-label={statusNames[session.latestRun?.status ?? ''] ?? '待启动'} title={statusNames[session.latestRun?.status ?? ''] ?? '待启动'}/>}
+            <h2 className="workbench-session-title" title={session && tab !== 'preview' ? [session.title, session.service ? '服务终端' : agentNames[session.agent], statusNames[session.latestRun?.status ?? ''] ?? '待启动'].filter(Boolean).join(' · ') : undefined}>{tab==='preview'?'文件预览':session?.title??'项目工作区'}</h2>
+          </div>
+        </>:<span className="workbench-page-title">AgentBerth</span>}</div>
         <div className="topbar-status">{investigationLink && <button type="button" className="workbench-control icon-button investigation-return"
           aria-label="返回排查任务" title={'返回排查任务 · '+investigationLink.title} onClick={() => {
             setInvestigationTarget({ id: investigationLink.id, archived: investigationLink.archived, nonce: ++investigationSequence.current });
@@ -767,6 +775,7 @@ export function App({sshWindow=false}: {sshWindow?: boolean}) {
       </div> : loading ? <WorkspaceSkeleton /> : <>
         {!sshWindow && investigationsOpened && state.apiVersion >= INVESTIGATION_API_VERSION && <Suspense fallback={page === 'investigations' ? <WorkspaceSkeleton /> : null}><InvestigationWorkbench visible={page === 'investigations'} connected={connected}
           experienceEnabled={state.apiVersion >= INVESTIGATION_EXPERIENCE_API_VERSION}
+          cloneEnabled={state.apiVersion >= INVESTIGATION_CLONE_API_VERSION}
           projects={workspaceProjects} sessions={state.sessions} platform={state.platform} target={investigationTarget} onSession={(item,repo,task)=>{
             if (repo.checkout) investigationLinks.current.set(JSON.stringify([repo.projectId, repo.checkout.path]), task);
             selectSession(item.projectId,item.id);

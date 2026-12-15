@@ -336,11 +336,6 @@ h2 {
   border-radius: 4px;
   white-space: nowrap
 }
-.live-badge {
-  background: var(--success-soft);
-  border-color: var(--success-border);
-  color: var(--success)
-}
 .agent-label {
   font-size: var(--fs-2xs);
   color: var(--text-muted)
@@ -2685,7 +2680,7 @@ textarea:focus-visible {
 .workbench-identity h1{font-weight:600;max-width:240px;flex:0 1 auto}
 .workbench-identity h2{font-weight:500;flex:0 1 auto;max-width:360px;color:var(--text-secondary)}
 .workbench-separator{color:var(--text-muted);flex-shrink:0}
-.workbench-identity .badge{flex-shrink:0;font-size: var(--fs-2xs);padding:2px 6px}
+.workbench-session-identity{display:flex;align-items:center;min-width:0;gap:6px}
 .workbench-header .topbar-status{font-size: var(--fs-xs);gap:8px;white-space:nowrap;flex-shrink:0}
 .workbench-header .topbar-status>.icon-button{width:28px;height:28px;display:grid;place-items:center}
 .workbench-header .resource-usage{font-size: var(--fs-2xs)}
@@ -2879,7 +2874,6 @@ textarea:focus-visible {
 .workbench-identity h1 { max-width: min(15rem, 58%); }
 .workbench-identity h2 { flex: 1 1 auto; }
 @container workbench-header (max-width: 510px) {
-  .workbench-identity .badge { display: none; }
   .workbench-header .git-branch { max-width: 32px; }
   .workbench-header .git-branch > span { display: none; }
 }

@@ -1,13 +1,38 @@
-import { realpath } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync, rmdirSync } from 'node:fs';
+import { mkdtemp, realpath, rm, stat } from 'node:fs/promises';
+import path from 'node:path';
 import type { DaemonServer } from '../daemon/server';
 import { sameDirectory } from '../daemon/history';
 import { INVESTIGATION_EXPERIENCE_REFERENCE_LIMIT, type Investigation, type InvestigationInspection, type InvestigationRepo, type InvestigationRequest } from '../shared/investigations';
 import { getExperience, hasExperience, relatedExperience, searchExperience } from './investigation-experience';
 
 type GitHost = ReturnType<DaemonServer['gitCorePort']>;
+type CloneRepo = Extract<InvestigationRepo, { mode: 'clone' }>;
+
+function cloneSource(remote: string): string {
+  if (path.isAbsolute(remote)) return path.normalize(remote);
+  if (/^(https?|ssh|git):\/\//i.test(remote)) {
+    const url = new URL(remote);
+    if (url.hostname && url.pathname.length > 1 && !url.password && !url.search && !url.hash
+        && (!url.username || url.protocol === 'ssh:')) return remote;
+  } else if (/^(?:[\w.-]+@)?(?:[\w.-]+|\[[\da-f:]+\]):(?![:/]*:)[^\s?#]+$/i.test(remote)) {
+    return remote;
+  }
+  throw new Error('请输入 HTTPS、SSH、Git 地址或本机绝对路径，认证使用 Git 凭据或 SSH 密钥');
+}
+
+function cloneName(remote: string): string {
+  const name = remote.split(/[\\/:]/).filter(Boolean).at(-1)?.replace(/\.git$/i, '');
+  return name?.slice(0, 100) || '仓库';
+}
 
 export function investigationRoutes(host: GitHost) {
-  const preparing = new Map<string, Set<string>>();
+  const preparing = new Map<string, Map<string, Promise<Investigation>>>();
+  const projectQueue = new Map<string, Promise<Investigation>>();
+  // Git status fans out into several commands. Queue excess preparations so
+  // concurrent tasks still leave room for ordinary workbench Git requests.
+  const preparingWorkspaces = new Set<Promise<Investigation>>();
 
   function taskById(id: string): Investigation {
     const task = host.store.investigation(id);
@@ -36,14 +61,76 @@ export function investigationRoutes(host: GitHost) {
     return current;
   }
 
-  async function prepare(task: Investigation, repo: InvestigationRepo): Promise<Investigation> {
+  async function prepareClone(task: Investigation, repo: CloneRepo): Promise<Investigation> {
+    const directory = task.cloneDirectory;
+    if (!directory || !sameDirectory(await realpath(directory), directory)) throw new Error('排查工作目录已更换');
+    const name = repo.projectName.replace(/[^\p{L}\p{N}._-]/gu, '-').slice(0, 36);
+    const checkout = await mkdtemp(path.join(directory, 'repo-' + name + '-'));
+    let registered = false;
+    try {
+      const remote = path.isAbsolute(repo.remote) ? await realpath(repo.remote) : repo.remote;
+      await host.git.cloneInvestigation(directory, checkout, remote, repo.branch);
+      const status = await host.git.status(checkout);
+      if (status.kind !== 'repository' || !status.head || !status.branch || (repo.branch && status.branch !== repo.branch)) {
+        throw new Error('克隆后未检出指定代码分支，请确认仓库中存在对应分支和提交');
+      }
+      const root = await realpath(status.root);
+      if (!sameDirectory(root, checkout)) throw new Error('克隆目录已更换');
+      if (host.closing) throw new Error('后台正在退出');
+      const current = taskById(task.id);
+      const prepared: InvestigationRepo = { ...repo, projectPath: root, baseCommit: status.head,
+        checkout: { path: root, root, branch: status.branch }, error: undefined };
+      current.repos = current.repos.map(item => item.projectId === repo.projectId ? prepared : item);
+      host.store.saveInvestigationClone(current, prepared);
+      registered = true;
+      host.changed();
+      return current;
+    } finally {
+      if (!registered) await rm(checkout, { recursive: true, force: true, maxRetries: 3 });
+    }
+  }
+
+  function prepare(task: Investigation, repo: InvestigationRepo): Promise<Investigation> | Investigation {
     if (task.archived) throw new Error('请先重新打开排查任务');
     if (repo.checkout) return task;
-    const projectId = repo.projectId;
-    if (host.gitBusy.has(projectId)) throw new Error('该项目正在执行 Git 操作，请稍后重试');
-    const active = preparing.get(task.id) ?? new Set<string>();
+    const { projectId } = repo;
+    const active = preparing.get(task.id) ?? new Map<string, Promise<Investigation>>();
+    const pending = active.get(projectId);
+    if (pending) return pending;
     preparing.set(task.id, active);
-    active.add(projectId);
+    const previous = repo.mode === 'clone' ? undefined : projectQueue.get(projectId);
+    const operation = (async () => {
+      if (previous) await Promise.allSettled([previous]);
+      while (preparingWorkspaces.size >= 2) await Promise.race([...preparingWorkspaces].map(job => job.catch(() => undefined)));
+      if (host.closing) throw new Error('后台正在退出');
+      const work = repo.mode === 'clone' ? prepareClone(task, repo) : prepareLocal(task, repo);
+      preparingWorkspaces.add(work);
+      try { return await work; }
+      catch (reason) {
+        if (host.closing || repo.mode !== 'clone') throw reason;
+        const current = taskById(task.id);
+        if (current.repos.find(item => item.projectId === projectId)?.checkout) throw reason;
+        return updateRepo(task.id, { ...repo, error: errorMessage(reason) });
+      } finally {
+        preparingWorkspaces.delete(work);
+      }
+    })().finally(() => {
+      if (projectQueue.get(projectId) === operation) projectQueue.delete(projectId);
+      active.delete(projectId);
+      if (!active.size) preparing.delete(task.id);
+    });
+    active.set(projectId, operation);
+    if (repo.mode !== 'clone') projectQueue.set(projectId, operation);
+    return operation;
+  }
+
+  function errorMessage(reason: unknown) {
+    return (reason instanceof Error ? reason.message : String(reason)).slice(0, 1000);
+  }
+
+  async function prepareLocal(task: Investigation, repo: Exclude<InvestigationRepo, CloneRepo>): Promise<Investigation> {
+    const { projectId } = repo;
+    if (host.gitBusy.has(projectId)) throw new Error('该项目正在执行 Git 操作，请稍后重试');
     host.gitBusy.add(projectId);
     try {
       host.requireProjectAvailable(projectId);
@@ -74,11 +161,10 @@ export function investigationRoutes(host: GitHost) {
       if (claimed) throw new Error('该工作区已关联排查任务「' + claimed.title + '」');
       return updateRepo(task.id, { ...repo, checkout: { path: cwd, root, branch: status.branch }, error: undefined });
     } catch (reason) {
-      return updateRepo(task.id, { ...repo, error: (reason instanceof Error ? reason.message : String(reason)).slice(0, 1000) });
+      if (host.closing) throw reason;
+      return updateRepo(task.id, { ...repo, error: errorMessage(reason) });
     } finally {
       host.gitBusy.delete(projectId);
-      active.delete(projectId);
-      if (!active.size) preparing.delete(task.id);
     }
   }
 
@@ -99,13 +185,35 @@ export function investigationRoutes(host: GitHost) {
     if (request.action === 'create') {
       const previous = host.store.investigation(request.taskId);
       if (previous) return previous;
+      const wantsClone = request.repos.some(repo => repo.mode === 'clone');
+      let parent: string | undefined;
+      if (wantsClone) {
+        if (!request.workingDirectory || !path.isAbsolute(request.workingDirectory)) throw new Error('请选择已有的绝对工作目录');
+        parent = await realpath(request.workingDirectory);
+        if (!(await stat(parent)).isDirectory()) throw new Error('排查工作目录必须是文件夹');
+        if (host.closing) throw new Error('后台正在退出');
+        const saved = host.store.investigation(request.taskId);
+        if (saved) return saved;
+      }
       const repos = request.repos.map(repo => {
+        if (repo.mode === 'clone') {
+          const remote = cloneSource(repo.remote);
+          return { ...repo, remote, projectId: randomUUID(), projectName: cloneName(remote), projectPath: '' };
+        }
         host.requireProjectAvailable(repo.projectId);
         const project = host.store.project(repo.projectId);
         return { ...repo, projectName: project.name, projectPath: project.path };
       });
       const task: Investigation = { id: request.taskId, title: request.title, createdAt: new Date().toISOString(), archived: false, notes: '', repos };
-      host.store.saveInvestigation(task);
+      if (parent) {
+        task.cloneDirectory = mkdtempSync(path.join(parent, 'berth-' + task.id.slice(0, 8) + '-'));
+        for (const repo of task.repos) if (repo.mode === 'clone') repo.projectPath = task.cloneDirectory;
+      }
+      try { host.store.saveInvestigation(task); }
+      catch (error) {
+        if (task.cloneDirectory) rmdirSync(task.cloneDirectory);
+        throw error;
+      }
       return task;
     }
 

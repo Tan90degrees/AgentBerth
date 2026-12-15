@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {promisify} from 'node:util';
-import {mkdtemp,mkdir,writeFile,readFile,rm,realpath} from 'node:fs/promises';
+import {mkdtemp,mkdir,writeFile,readFile,rm,realpath,readdir} from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import {GitWorkspace,parseGitStatus,gitMessage} from '../src/daemon/git';
@@ -215,8 +215,8 @@ test('investigations isolate parallel checkouts, resume partial setup and preser
       { projectId: tools.id, mode: 'new', baseRef: 'refs/heads/diagnostics' },
     ] });
     await investigate({ action: 'create', taskId: secondId, title: 'Rendering', repos: [{ projectId: code.id, mode: 'new' }] });
-    const firstReady = await investigate({ action: 'prepare', taskId: first.id, projectId: code.id });
-    const secondReady = await investigate({ action: 'prepare', taskId: secondId, projectId: code.id });
+    const [firstReady, secondReady] = await Promise.all([first.id, secondId].map(taskId =>
+      investigate({ action: 'prepare', taskId, projectId: code.id })));
     const left = firstReady.repos[0].checkout!, right = secondReady.repos[0].checkout!;
     assert.ok(left.branch && right.branch && left.branch !== right.branch);
     const failed = await investigate({ action: 'prepare', taskId: first.id, projectId: tools.id });
@@ -259,6 +259,70 @@ test('investigations isolate parallel checkouts, resume partial setup and preser
     assert.equal(restored.archived, true);
     assert.deepEqual(restored.repos[0].checkout, left);
     assert.equal((await investigate({ action: 'archive', taskId: first.id, archived: false })).archived, false);
+  } finally {
+    connection.close();
+    await server.close();
+  }
+});
+
+test('clone investigations use independent directories and branches and retry only the failed repository', { timeout: 60000 }, async t => {
+  const { dir, remote, a } = await fixture(t);
+  const workingDirectory = path.join(dir, '排查 工作目录');
+  await mkdir(workingDirectory);
+  await git(a, 'switch', '-c', 'diagnostics/feature');
+  await writeFile(path.join(a, 'feature.txt'), 'feature');
+  await git(a, 'add', 'feature.txt');
+  await git(a, 'commit', '-m', 'feature');
+  await git(a, 'push', 'origin', 'diagnostics/feature');
+  const server = new DaemonServer(path.join(dir, 'clone-data'));
+  const connection = await DaemonConnection.open(await server.listen(), () => {});
+  try {
+    const investigate = <T = Investigation>(params: InvestigationRequest) => connection.rpc<T>('investigations', params);
+    const source = (branch?: string) => ({ projectId: randomUUID(), mode: 'clone' as const, remote, branch });
+    const create = (title: string, repos: ReturnType<typeof source>[]) =>
+      investigate({ action: 'create', taskId: randomUUID(), title, workingDirectory, repos });
+    await assert.rejects(create('Invalid URL', [{ ...source(), remote: 'https://user:fixture-secret@example.invalid/team/repo.git' }]), /Git 凭据/);
+    assert.deepEqual(await readdir(workingDirectory), []);
+
+    const [first, second] = await Promise.all([
+      create('Feature investigation', [source('diagnostics/feature'), source('diagnostics/missing')]),
+      create('Default branch investigation', [source()]),
+    ]);
+    const prepare = (task: Investigation, index = 0) => investigate({ action: 'prepare', taskId: task.id, projectId: task.repos[index].projectId });
+    const [, , , result] = await Promise.all([prepare(first), prepare(first), prepare(first, 1), prepare(second)]);
+    const get = (task: Investigation) => investigate({ action: 'get', taskId: task.id });
+    const partial = await get(first);
+    assert.ok(partial.repos[0].checkout, partial.repos[0].error);
+    assert.ok(result.repos[0].checkout, result.repos[0].error);
+    assert.match(partial.repos[1].error ?? '', /branch.*not found/i);
+    const feature = partial.repos[0].checkout;
+    const main = result.repos[0].checkout;
+    for (const [task, checkout] of [[partial, feature], [result, main]] as const) {
+      assert.equal(path.dirname(checkout.path), await realpath(task.cloneDirectory!));
+      assert.equal(path.dirname(task.cloneDirectory!), await realpath(workingDirectory));
+      assert.equal((await investigate<InvestigationInspection>({ action: 'inspect', taskId: task.id, projectId: task.repos[0].projectId })).branch, checkout.branch);
+    }
+    assert.equal(feature.branch, 'diagnostics/feature');
+    assert.equal(main.branch, 'main');
+    assert.notEqual(feature.root, main.root);
+    assert.equal(await readFile(path.join(feature.path, 'feature.txt'), 'utf8'), 'feature');
+    await assert.rejects(readFile(path.join(main.path, 'feature.txt')), { code: 'ENOENT' });
+    await writeFile(path.join(feature.path, 'base.txt'), 'local change');
+    assert.equal((await readFile(path.join(main.path, 'base.txt'), 'utf8')).trim(), 'base');
+    assert.equal((await readdir(partial.cloneDirectory!)).length, 1, 'Failed and duplicate clone attempts do not leave folders');
+
+    await git(a, 'push', 'origin', 'HEAD:refs/heads/diagnostics/missing');
+    const retried = await prepare(first, 1);
+    assert.equal(retried.repos[1].checkout?.branch, 'diagnostics/missing');
+    assert.deepEqual(retried.repos[0].checkout, feature);
+    const projects = (await connection.rpc<State>('state')).projects;
+    assert.equal(projects.length, 3);
+    assert.equal(projects.find(project => project.id === first.repos[0].projectId)?.path, feature.path);
+    await investigate({ action: 'saveNotes', taskId: first.id, notes: 'Observed in cloned feature', expected: '' });
+    await investigate({ action: 'archive', taskId: first.id, archived: true });
+    const experience = await investigate<InvestigationExperiencePage>({ action: 'searchExperience', projectId: second.repos[0].projectId,
+      query: 'cloned feature', confirmedOnly: false, offset: 0 });
+    assert.deepEqual(experience.items.map(item => item.taskId), [first.id]);
   } finally {
     connection.close();
     await server.close();

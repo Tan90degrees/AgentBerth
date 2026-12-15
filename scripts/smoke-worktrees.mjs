@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { mkdtemp, mkdir, writeFile, readFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -111,7 +111,7 @@ async function checkInvestigations(page, { folder, root, project, session, run }
   await form.waitFor({ state: 'hidden' });
   const codeRepo = () => detail().getByRole('region', { name: 'Worktree fixture', exact: true });
   const toolsRepo = () => detail().getByRole('region', { name: 'Diagnostics fixture', exact: true });
-  await toolsRepo().getByRole('button', { name: '新建 CLI 会话', exact: true }).waitFor({ timeout: 60000 });
+  await Promise.all([codeRepo(), toolsRepo()].map(repo => repo.getByRole('button', { name: '新建 CLI 会话', exact: true }).waitFor({ timeout: 60000 })));
 
   const task = (await rpc('investigations', { action: 'list' })).find(item => item.title === 'Inspect memory');
   const checkout = task.repos.find(item => item.projectId === project.id).checkout.path;
@@ -191,7 +191,35 @@ async function checkInvestigations(page, { folder, root, project, session, run }
   const latest = (await rpc('state', {})).sessions.find(item => item.id === session.id).latestRun;
   assert.equal(latest.id, run.id);
   assert.equal(latest.status, 'running');
-  console.log('Investigation smoke: two repositories, live CLI, isolated Git changes, validation, archive, experience search and reuse passed');
+
+  const workingDirectory = path.join(folder, 'investigation clones');
+  const remote = path.join(folder, 'worktree-remote.git');
+  await mkdir(workingDirectory);
+  await board().getByRole('button', { name: '＋ 新建排查任务', exact: true }).click();
+  await form.getByLabel('任务名称').fill('Inspect remote branch');
+  await form.getByRole('button', { name: '从仓库地址克隆', exact: true }).click();
+  await form.getByLabel('工作目录', { exact: true }).fill(workingDirectory);
+  await form.getByLabel('代码仓地址', { exact: true }).fill(remote);
+  await form.getByLabel('排查分支', { exact: true }).fill('feature/remote-worktree');
+  await form.getByRole('button', { name: '创建排查任务', exact: true }).click();
+  await form.waitFor({ state: 'hidden' });
+  const cloned = board().getByRole('article', { name: 'Inspect remote branch', exact: true });
+  await cloned.getByText('feature/remote-worktree', { exact: false }).first().waitFor();
+  await cloned.getByRole('button', { name: '新建 CLI 会话', exact: true }).click();
+  await cli.getByLabel('会话名称').fill('Cloned branch CLI');
+  await cli.getByRole('button', { name: '创建并启动' }).click();
+  await cli.waitFor({ state: 'hidden' });
+  const cloneTask = (await rpc('investigations', { action: 'list' })).find(item => item.title === 'Inspect remote branch');
+  const clonePath = cloneTask.repos[0].checkout.path;
+  assert.match(path.relative(await realpath(workingDirectory), path.dirname(clonePath)), /^berth-[a-f0-9]{8}-[^\\/]+$/);
+  assert.equal(await git(clonePath, 'branch', '--show-current'), 'feature/remote-worktree');
+  assert.equal((await readFile(path.join(clonePath, 'from-remote.txt'), 'utf8')).trim(), 'WORKTREE_REMOTE_CONTENT');
+  await page.locator('.workbench-header').getByRole('img', { name: '运行中', exact: true }).waitFor();
+  const cloneSession = (await rpc('state', {})).sessions.find(item => item.title === 'Cloned branch CLI');
+  assert.equal(cloneSession.latestRun.status, 'running');
+  assert.equal(cloneSession.worktreePath, clonePath);
+  assert.equal((await rpc('state', {})).sessions.find(item => item.id === session.id).latestRun.id, run.id);
+  console.log('Investigation smoke: isolated Git changes, experience reuse, branch clone and concurrent CLI sessions passed');
 }
 
 if(process.argv[1]&&fileURLToPath(import.meta.url)===path.resolve(process.argv[1])){

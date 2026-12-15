@@ -2,6 +2,7 @@ import { z } from 'zod';
 
 export const INVESTIGATION_API_VERSION = 70;
 export const INVESTIGATION_EXPERIENCE_API_VERSION = 71;
+export const INVESTIGATION_CLONE_API_VERSION = 72;
 export const INVESTIGATION_EXPERIENCE_PAGE_SIZE = 20;
 export const INVESTIGATION_EXPERIENCE_REFERENCE_LIMIT = 16;
 const taskId = z.uuid();
@@ -12,12 +13,14 @@ const ref = z.string().trim().min(1).max(255)
 const repoInput = z.discriminatedUnion('mode', [
   z.object({ projectId, mode: z.literal('new'), baseRef: ref.optional() }).strict(),
   z.object({ projectId, mode: z.literal('existing'), worktreePath: checkoutPath.nullable() }).strict(),
+  z.object({ projectId, mode: z.literal('clone'), remote: z.string().trim().min(1).max(2048).refine(value => !/[\x00-\x1f\x7f]/.test(value), '仓库地址无效'), branch: ref.optional() }).strict(),
 ]);
 export const investigationRequestSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('list') }).strict(),
   z.object({ action: z.literal('get'), taskId }).strict(),
   z.object({
     action: z.literal('create'), taskId, title: z.string().trim().min(1).max(100),
+    workingDirectory: checkoutPath.optional(),
     repos: z.array(repoInput).min(1).max(16).refine(repos => new Set(repos.map(repo => repo.projectId)).size === repos.length, '每个项目只能选择一次'),
   }).strict(),
   z.object({ action: z.literal('prepare'), taskId, projectId }).strict(),
@@ -58,6 +61,7 @@ export interface Investigation {
   archived: boolean;
   notes: string;
   repos: InvestigationRepo[];
+  cloneDirectory?: string;
   experienceCollectedAt?: string;
   experienceUpdatedAt?: string;
   experienceConfirmed?: boolean;

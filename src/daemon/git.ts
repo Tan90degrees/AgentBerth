@@ -120,6 +120,14 @@ export class GitWorkspace {
     return resolved;
   }
 
+  async cloneInvestigation(parent: string, target: string, remote: string, branch?: string): Promise<void> {
+    if (branch) await this.command(parent, ['check-ref-format', 'refs/heads/' + branch]);
+    const protocols = ['https', 'http', 'ssh', 'git', ...(path.isAbsolute(remote) ? ['file'] : [])];
+    const config = ['-c', 'protocol.allow=never', ...protocols.flatMap(protocol => ['-c', `protocol.${protocol}.allow=always`])];
+    await this.command(parent, [...config, 'clone', '--quiet', '--no-local', '--no-recurse-submodules',
+      ...(branch ? ['--branch', branch] : []), '--', remote, target], true);
+  }
+
   async createWorktree(cwd:string,branch:string,createBranch=true,baseRef?:string):Promise<GitWorktree>{
     const status=await this.status(cwd);this.requireRepository(status);
     if(status.operation||status.conflicts)throw new Error('仓库存在未完成的 Git 操作或冲突，请处理后再创建 Worktree');

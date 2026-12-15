@@ -61,8 +61,14 @@ function compare(a: { entry: InvestigationExperience; score: number }, b: { entr
 export function searchExperience(tasks: Investigation[], request: Search): InvestigationExperiencePage {
   const phrase = normalize(request.query);
   const tokens = keywords(phrase);
+  const projectIds = new Set([request.projectId]);
+  if (request.projectId) {
+    const clones = tasks.flatMap(task => task.repos.filter(repo => repo.mode === 'clone'));
+    const source = clones.find(repo => repo.projectId === request.projectId);
+    if (source) for (const clone of clones) if (clone.remote === source.remote) projectIds.add(clone.projectId);
+  }
   const matching = catalog(tasks).flatMap(entry => {
-    if ((request.confirmedOnly && !entry.confirmed) || (request.projectId && !entry.repos.some(repo => repo.id === request.projectId))) return [];
+    if ((request.confirmedOnly && !entry.confirmed) || (request.projectId && !entry.repos.some(repo => projectIds.has(repo.id)))) return [];
     const result = match(entry, tokens, phrase);
     if (phrase && (!result.score || result.matches < tokens.length)) return [];
     return [{ entry, score: result.score + rank(entry) }];
@@ -74,12 +80,13 @@ export function relatedExperience(tasks: Investigation[], task: Investigation): 
   const sourceIds = new Set(task.experienceReferences ?? []);
   const targets = new Map(tasks.map(item => [item.id, item]));
   const projectIds = new Set(task.repos.map(repo => repo.projectId));
+  const remoteSources = new Set(task.repos.flatMap(repo => repo.mode === 'clone' ? [repo.remote] : []));
   const tokens = keywords(task.title).filter(term => term.length > 1 && !generalTerms.has(term));
   const related = tokens.length ? catalog(tasks).flatMap(entry => {
     if (entry.taskId === task.id || sourceIds.has(entry.taskId)) return [];
     const result = match(entry, tokens, normalize(task.title));
     if (!result.matches) return [];
-    const sameProject = entry.repos.some(repo => projectIds.has(repo.id));
+    const sameProject = targets.get(entry.taskId)?.repos.some(repo => projectIds.has(repo.projectId) || (repo.mode === 'clone' && remoteSources.has(repo.remote)));
     return [{ entry, score: result.score + (sameProject ? 6 : 0) + rank(entry) }];
   }).sort(compare).slice(0, 3).map(item => item.entry) : [];
   const references = [...sourceIds].flatMap(id => {
