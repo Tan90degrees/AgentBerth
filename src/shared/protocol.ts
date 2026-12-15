@@ -6,14 +6,14 @@ import type { UiPalette } from './ui-palettes';
 import { extensionRequestSchema, type ExtensionSnapshot, type ExtensionRequest } from './extensions';
 import { acpConfigSchema, type AcpSnapshot, type AcpEvent, type AcpTerminal, type AcpNotice } from './acp';
 import { acpImageChunkSchema, acpMessageSchema, acpMcpServersSchema } from './acp-workbench';
-import { INVESTIGATION_API_VERSION, investigationRequestSchema } from './investigations';
+import { INVESTIGATION_WORKSPACE_API_VERSION, investigationRequestSchema } from './investigations';
 
 const copyEntrySchema=z.object({hash:z.string().regex(/^[a-f0-9]{64}$/),size:z.number().int().min(0),mode:z.number().int().min(0).max(511)}).nullable();
 const copyChangeSchema=z.object({path:z.string().min(1).max(1024),kind:z.enum(['added','modified','deleted','blocked']),before:copyEntrySchema,after:copyEntrySchema,conflict:z.boolean(),reason:z.string().max(2000).optional()}).strict();
 const copyOptionsSchema=z.object({excludes:z.array(z.string().min(1).max(300)).max(128).default(DEFAULT_COPY_EXCLUDES),maxBytes:z.number().int().min(1024*1024).max(128*1024**3).default(8*1024**3),skipLinks:z.boolean().default(false)}).strict();
 const copyRequestSchema=z.object({action:z.enum(['list','status','scan','create','reset','changes','preview','apply','export','delete','job','cancel']),projectId:z.string().uuid().optional(),workspaceId:z.string().regex(/^[a-f0-9]{32}$/).optional(),jobId:z.string().uuid().optional(),name:z.string().max(100).optional(),owner:z.string().max(200).optional(),options:copyOptionsSchema.default({excludes:DEFAULT_COPY_EXCLUDES,maxBytes:8*1024**3,skipLinks:false}),token:z.string().uuid().optional(),skipLinks:z.boolean().default(false),path:z.string().max(1024).optional(),changes:z.array(copyChangeSchema).min(1).max(32).optional(),offset:z.number().int().min(0).default(0),limit:z.number().int().min(1).max(50).default(50)}).strict().superRefine((value,ctx)=>{const missing=(key:string)=>ctx.addIssue({code:'custom',message:'缺少参数：'+key,path:[key]});if(['job','cancel'].includes(value.action)){if(!value.jobId)missing('jobId');}else if(value.action!=='list'){if(!value.projectId)missing('projectId');if(!value.workspaceId)missing('workspaceId');}if(['create','reset'].includes(value.action)&&!value.token)missing('token');if(value.action==='preview'&&!value.path)missing('path');if(value.action==='apply'&&!value.changes?.length)missing('changes');});
 export const PROTOCOL_VERSION = 1;
-export const API_VERSION = INVESTIGATION_API_VERSION;
+export const API_VERSION = INVESTIGATION_WORKSPACE_API_VERSION;
 export const DEFAULT_TERMINAL_LIMIT = 16;
 export const TERMINAL_LIMIT_MAX = 128;
 export const builtinAgentSchema = z.enum(['shell', 'codex', 'claude', 'opencode', 'pi', 'custom']);
@@ -181,7 +181,7 @@ export const requestSchema = z.discriminatedUnion('method', [
   z.object({ id, method: z.literal('createProject'), params: z.object({ name: title, path: z.string().min(1).max(4096) }).strict() }),
   z.object({ id, method: z.literal('updateProject'), params: z.object({ projectId: id, name: title, path: z.string().min(1).max(4096) }).strict() }),
   z.object({ id, method: z.literal('deleteProject'), params: z.object({ projectId: id }).strict() }),
-  z.object({ id, method: z.literal('createSession'), params: z.object({ projectId: id, requestId:id.optional(), ...sessionConfig }).strict() }),
+  z.object({ id, method: z.literal('createSession'), params: z.object({ projectId: id, requestId:id.optional(), investigationId:id.optional(), ...sessionConfig }).strict() }),
   z.object({ id, method: z.literal('updateSession'), params: z.object({ sessionId: id, ...sessionConfig }).strict() }),
   z.object({ id, method: z.literal('deleteSession'), params: z.object({ sessionId: id }).strict() }),
   z.object({ id, method: z.literal('restoreDeleted'), params: z.object({ token: id }).strict() }),
@@ -245,7 +245,7 @@ export interface Run { id: string; sessionId: string; pid: number | null; status
 export const managedSessionsSchema=z.object({kind:z.literal('superagent'),taskId:z.uuid(),projectId:z.uuid(),sessionIds:z.array(z.uuid()).min(1).max(2)}).strict();
 export type ManagedSessions=z.infer<typeof managedSessionsSchema>;
 export interface SessionOwner {kind:'superagent';pluginId:string;taskId:string;projectId:string}
-export interface Session { service?:boolean; owner?:SessionOwner; remote?: RemoteConfig | null; worktreePath?: string | null; id: string; projectId: string; title: string; agent: Agent; command: string; terminal: TerminalConfig | null; createdAt: string; updatedAt: string; nativeSessionId: string | null; transcriptPath: string | null; latestRun: Run | null }
+export interface Session { service?:boolean; owner?:SessionOwner; remote?: RemoteConfig | null; worktreePath?: string | null; investigationId?: string | null; id: string; projectId: string; title: string; agent: Agent; command: string; terminal: TerminalConfig | null; createdAt: string; updatedAt: string; nativeSessionId: string | null; transcriptPath: string | null; latestRun: Run | null }
 export interface WindowsPty { backend: 'conpty' | 'winpty'; buildNumber: number }
 export interface WorkspaceRecovery { id: string; status: 'restoring' | 'completed'; total: number; restored: number; resumed: number; skipped: number; errors: {sessionId: string; title: string; message: string}[] }
 export interface State { agentActivities?:import('./pet').AgentActivity[];extensions?:ExtensionSnapshot; recovery?: WorkspaceRecovery; projects: Project[]; sessions: Session[]; agents?: AgentDefinition[]; maxActiveTerminals: number; maxSshTerminals: number; platform: string; windowsPty?: WindowsPty; settings: Settings; apiVersion: number }

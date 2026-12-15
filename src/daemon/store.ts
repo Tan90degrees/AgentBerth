@@ -12,6 +12,9 @@ import { API_VERSION, DEFAULT_SETTINGS, settingsSchema, agentDefinitionSchema, i
 import { restartPlanSchema, type RestartEntry } from './recovery';
 import type {ManagedSessions,SessionOwner} from '../shared/protocol';
 import type { AcpEvent, AcpTerminal } from '../shared/acp';
+import { sameDirectory } from './history';
+
+interface InvestigationValidationTarget { taskId: string; projectId: string; title: string }
 
 const emptyHistory = (): History => ({ messages: [], warnings: [], path: null, nativeSessionId: null });
 
@@ -61,7 +64,7 @@ export class Store {
         id TEXT PRIMARY KEY, projectId TEXT NOT NULL REFERENCES projects(id), title TEXT NOT NULL,
         agent TEXT NOT NULL, command TEXT NOT NULL, nativeSessionId TEXT, transcriptPath TEXT,
         createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0,
-        remote TEXT, terminal TEXT, worktreePath TEXT, service INTEGER NOT NULL DEFAULT 0,
+        remote TEXT, terminal TEXT, worktreePath TEXT, service INTEGER NOT NULL DEFAULT 0, investigationId TEXT,
         history TEXT NOT NULL DEFAULT '{"messages":[],"warnings":[],"path":null,"nativeSessionId":null}'
       );
       CREATE TABLE IF NOT EXISTS runs (
@@ -95,6 +98,9 @@ export class Store {
     this.db.exec('CREATE TABLE IF NOT EXISTS ssh_connections (id TEXT PRIMARY KEY, value TEXT NOT NULL, fingerprint TEXT)');
     this.db.exec(`CREATE TABLE IF NOT EXISTS session_owners(sessionId TEXT PRIMARY KEY,projectId TEXT NOT NULL,pluginId TEXT NOT NULL,taskId TEXT NOT NULL,kind TEXT NOT NULL);CREATE TRIGGER IF NOT EXISTS remove_session_owner AFTER DELETE ON sessions BEGIN DELETE FROM session_owners WHERE sessionId=old.id;END;`);
     if(existing&&schemaVersion<8)this.db.exec('ALTER TABLE sessions ADD COLUMN service INTEGER NOT NULL DEFAULT 0');
+    // The association is optional; older schema 9 rows and undo snapshots still load with NULL.
+    if (existing && !this.db.prepare('PRAGMA table_info(sessions)').all().some(column => column.name === 'investigationId'))
+      this.db.exec('ALTER TABLE sessions ADD COLUMN investigationId TEXT');
     this.db.exec(`CREATE TABLE IF NOT EXISTS deletions (
       token TEXT PRIMARY KEY, kind TEXT NOT NULL, label TEXT NOT NULL,
       projectId TEXT NOT NULL, sessionId TEXT, deletedAt TEXT NOT NULL, payload TEXT NOT NULL
@@ -125,6 +131,22 @@ export class Store {
   saveInvestigation(task: Investigation): void {
     this.db.prepare('INSERT INTO investigations (id, value) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET value=excluded.value')
       .run(task.id, JSON.stringify(task));
+  }
+
+  requireInvestigationWorkspace(id: string, projectId: string, cwd: string, creating = false): void {
+    const task = this.investigation(id);
+    if (!task || (creating && task.archived)) throw new Error('请先打开排查任务');
+    const repo = task.repos.find(item => item.projectId === projectId);
+    if (!repo?.checkout || !sameDirectory(repo.checkout.path, cwd) || !sameDirectory(repo.projectPath, this.project(projectId).path))
+      throw new Error('排查会话必须使用任务所选的工作区');
+  }
+
+  investigationValidationTarget(session: Session, cwd: string): InvestigationValidationTarget | undefined {
+    if (!session.service || session.remote || session.owner) return;
+    const matches = (repo: Investigation['repos'][number]) => repo.projectId === session.projectId && repo.checkout && sameDirectory(repo.checkout.path, cwd);
+    const task = session.investigationId ? this.investigation(session.investigationId) : this.investigations().find(item => !item.archived
+      && item.repos.some(repo => repo.mode !== 'workspace' && matches(repo)));
+    return task && !task.archived && task.repos.some(matches) ? { taskId: task.id, projectId: session.projectId, title: session.title } : undefined;
   }
 
   sshConnections(): SshConnection[] {
@@ -159,7 +181,7 @@ export class Store {
       WHERE s.archived = 0`).all() as unknown as Run[];
     const bySession = new Map(latest.map(run => [run.sessionId, run]));
     const owners=new Map(this.db.prepare('SELECT sessionId,kind,pluginId,taskId,projectId FROM session_owners').all().map(({sessionId,...owner})=>[String(sessionId),owner]));
-    const sessions = this.db.prepare('SELECT id, projectId, title, agent, command, terminal, remote, worktreePath, service, createdAt, updatedAt, nativeSessionId, transcriptPath FROM sessions WHERE archived = 0 ORDER BY updatedAt DESC').all()
+    const sessions = this.db.prepare('SELECT id, projectId, title, agent, command, terminal, remote, worktreePath, service, investigationId, createdAt, updatedAt, nativeSessionId, transcriptPath FROM sessions WHERE archived = 0 ORDER BY updatedAt DESC').all()
       .map(row => ({ ...row, service:!!row.service, owner:owners.get(String(row.id)), remote: row.remote ? JSON.parse(String(row.remote)) : null, terminal: row.terminal ? JSON.parse(String(row.terminal)) : null, latestRun: bySession.get(String(row.id)) ?? null })) as unknown as Session[];
     const settings=this.settings();
     return { projects, sessions, agents: this.agents(), maxActiveTerminals: settings.maxActiveTerminals, maxSshTerminals: settings.maxSshTerminals, platform: process.platform, windowsPty: windowsPtyFor(process.platform, release()), settings, apiVersion: API_VERSION };
@@ -225,7 +247,7 @@ export class Store {
   }
 
   session(id: string): Session {
-    const row = this.db.prepare('SELECT id, projectId, title, agent, command, terminal, remote, worktreePath, service, createdAt, updatedAt, nativeSessionId, transcriptPath FROM sessions WHERE id = ?').get(id);
+    const row = this.db.prepare('SELECT id, projectId, title, agent, command, terminal, remote, worktreePath, service, investigationId, createdAt, updatedAt, nativeSessionId, transcriptPath FROM sessions WHERE id = ?').get(id);
     if (!row) throw new Error('会话不存在');
     const latestRun = this.db.prepare('SELECT id, sessionId, pid, status, startedAt, endedAt, exitCode, command, shell, error, recordOutput FROM runs WHERE sessionId = ? ORDER BY rowid DESC LIMIT 1').get(id) ?? null;
     return { ...row, service:!!row.service, owner:this.sessionOwner(String(row.id)), remote: row.remote ? JSON.parse(String(row.remote)) : null, terminal: row.terminal ? JSON.parse(String(row.terminal)) : null, latestRun } as unknown as Session;
@@ -235,19 +257,19 @@ export class Store {
   manageSessions(pluginId:string,value:ManagedSessions){
     if(!this.db.prepare('SELECT id FROM projects WHERE id=?').get(value.projectId))return;this.transaction(()=>{for(const sessionId of value.sessionIds){const previous=this.sessionOwner(sessionId),session=this.db.prepare('SELECT projectId,remote FROM sessions WHERE id=?').get(sessionId);if(previous&&(previous.pluginId!==pluginId||previous.taskId!==value.taskId||previous.projectId!==value.projectId))throw new Error('会话已由其他任务管理');if(session&&(session.projectId!==value.projectId||session.remote))throw new Error('不能接管其他项目或 SSH 会话');if(!previous)this.db.prepare('INSERT INTO session_owners VALUES (?,?,?,?,?)').run(sessionId,value.projectId,pluginId,value.taskId,value.kind);}});
   }
-  createSession(projectId: string, title: string, agent: Agent, command: string, terminal: TerminalConfig | null = null, remote: RemoteConfig | null = null, worktreePath: string | null = null,requestedId?:string,service=false): Session {
+  createSession(projectId: string, title: string, agent: Agent, command: string, terminal: TerminalConfig | null = null, remote: RemoteConfig | null = null, worktreePath: string | null = null,requestedId?:string,service=false,investigationId?:string): Session {
     this.project(projectId);
     const owner=requestedId?this.sessionOwner(requestedId):undefined;if(owner&&(owner.projectId!==projectId||remote))throw new Error('任务会话归属与项目不匹配');
     command = this.sessionCommand(agent, command, service, remote);
     if(requestedId&&this.db.prepare('SELECT id FROM sessions WHERE id=?').get(requestedId)){
       const previous=this.session(requestedId),saved=this.db.prepare('SELECT archived FROM sessions WHERE id=?').get(requestedId);
-      if(saved?.archived||JSON.stringify([previous.projectId,previous.agent,previous.command,previous.terminal,previous.remote??null,previous.worktreePath??null,!!previous.service])!==JSON.stringify([projectId,agent,command,terminal,remote,worktreePath,service]))throw new Error('会话创建请求 ID 已用于不同的启动配置');
+      if(saved?.archived||JSON.stringify([previous.projectId,previous.agent,previous.command,previous.terminal,previous.remote??null,previous.worktreePath??null,!!previous.service,previous.investigationId??null])!==JSON.stringify([projectId,agent,command,terminal,remote,worktreePath,service,investigationId??null]))throw new Error('会话创建请求 ID 已用于不同的启动配置');
       return previous;
     }
     if (Number(this.db.prepare('SELECT COUNT(*) AS count FROM sessions WHERE archived = 0').get()!.count) >= 2000) throw new Error('最多管理 2000 个未归档会话');
     const id = requestedId??randomUUID();
     const now = new Date().toISOString();
-    this.db.prepare('INSERT INTO sessions (id, projectId, title, agent, command, terminal, remote, worktreePath, service, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(id, projectId, title, agent, command, terminal ? JSON.stringify(terminal) : null, remote ? JSON.stringify(remote) : null, worktreePath, Number(service), now, now);
+    this.db.prepare('INSERT INTO sessions (id, projectId, title, agent, command, terminal, remote, worktreePath, service, investigationId, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(id, projectId, title, agent, command, terminal ? JSON.stringify(terminal) : null, remote ? JSON.stringify(remote) : null, worktreePath, Number(service), investigationId ?? null, now, now);
     return this.session(id);
   }
 
@@ -575,13 +597,30 @@ export class Store {
   setPid(id: string, pid: number): void { this.db.prepare('UPDATE runs SET pid = ? WHERE id = ?').run(pid, id); }
   stopping(id: string): void { this.db.prepare("UPDATE runs SET status = 'stopping' WHERE id = ?").run(id); }
   running(id: string): void { this.db.prepare("UPDATE runs SET status = 'running' WHERE id = ?").run(id); }
-  finish(id: string, status: Run['status'], exitCode: number | null, error: string | null, snapshot: string, seq: number, cols: number, rows: number): void {
+  finish(id: string, status: Run['status'], exitCode: number | null, error: string | null, snapshot: string, seq: number, cols: number, rows: number,
+    validationTarget?: InvestigationValidationTarget): void {
     if (!this.run(id).recordOutput) snapshot = '';
     // Native PTY exit callbacks can omit the code or report a non-finite value
     // during Windows shutdown. Preserve unknown as NULL, rather than rejecting
     // the completion write and leaving the terminal permanently live.
     const safeExitCode = typeof exitCode === 'number' && Number.isSafeInteger(exitCode) ? exitCode : null;
-    this.db.prepare('UPDATE runs SET status = ?, endedAt = ?, exitCode = ?, error = ?, snapshot = ?, seq = ?, cols = ?, rows = ? WHERE id = ?').run(status, new Date().toISOString(), safeExitCode, error, snapshot, seq, cols, rows, id);
+    const endedAt = new Date().toISOString();
+    const finishRun = () => this.db.prepare('UPDATE runs SET status = ?, endedAt = ?, exitCode = ?, error = ?, snapshot = ?, seq = ?, cols = ?, rows = ? WHERE id = ?')
+      .run(status, endedAt, safeExitCode, error, snapshot, seq, cols, rows, id);
+    const task = validationTarget && status === 'exited' && safeExitCode !== null ? this.investigation(validationTarget.taskId) : undefined;
+    if (!validationTarget || !task || safeExitCode === null || task.validationResults?.some(result => result.runId === id)) {
+      finishRun();
+      return;
+    }
+    this.transaction(() => {
+      finishRun();
+      task.validationResults = [
+        { runId: id, projectId: validationTarget.projectId, title: validationTarget.title, endedAt, exitCode: safeExitCode },
+        ...(task.validationResults ?? []),
+      ].slice(0, 12);
+      task.experienceUpdatedAt = endedAt;
+      this.saveInvestigation(task);
+    });
   }
   savedScreen(id: string): { snapshot: string; seq: number; cols: number; rows: number } {
     return this.db.prepare('SELECT snapshot, seq, cols, rows FROM runs WHERE id = ?').get(id) as unknown as { snapshot: string; seq: number; cols: number; rows: number };

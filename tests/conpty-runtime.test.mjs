@@ -1,9 +1,26 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync,mkdirSync,writeFileSync,readFileSync,rmSync,existsSync } from 'node:fs';
+import { copyFileSync,mkdtempSync,mkdirSync,writeFileSync,readFileSync,rmSync,existsSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import os from 'node:os';
-import { prepareConptyRuntime } from '../scripts/conpty-runtime.mjs';
+import { prepareConptyRuntime, prepareConptySource } from '../scripts/conpty-runtime.mjs';
+
+test('the pinned ConPTY concurrency fix applies idempotently and rejects incompatible source',t=>{
+ const root=mkdtempSync(path.join(os.tmpdir(),'berth-conpty-source-'));t.after(()=>rmSync(root,{recursive:true,force:true}));
+ const require=createRequire(import.meta.url), dependency=path.dirname(require.resolve('node-pty/package.json'));
+ const source=path.join(root,'node_modules','node-pty','src','win','conpty.cc');
+ mkdirSync(path.dirname(source),{recursive:true});copyFileSync(path.join(dependency,'src','win','conpty.cc'),source);
+ prepareConptySource(root);
+ const patched=readFileSync(source,'utf8');
+ assert.match(patched,/std::mutex g_ptyHandlesMutex/);
+ assert.doesNotMatch(patched,/assert\(remove_pty_baton/);
+ prepareConptySource(root);
+ assert.equal(readFileSync(source,'utf8'),patched);
+ writeFileSync(source,'incompatible source');
+ assert.throws(()=>prepareConptySource(root),/无法应用 Windows ConPTY 补丁/);
+ assert.equal(readFileSync(source,'utf8'),'incompatible source');
+});
 
 test('ConPTY runtime is restored after native rebuild cleanup, including ARM64 and overwritten stale copies',t=>{
  const root=mkdtempSync(path.join(os.tmpdir(),'berth-conpty-'));t.after(()=>rmSync(root,{recursive:true,force:true}));

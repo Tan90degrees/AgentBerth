@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { generateKeyPairSync, randomUUID } from 'node:crypto';
@@ -23,6 +23,7 @@ test('explicit full quit checkpoints running sessions; reopen resumes final nati
   const connect=async()=>{const c=await connectDaemon(data,path.resolve('dist/daemon.cjs'),process.execPath,()=>{});connections.push(c);return c;};
   t.after(async()=>{await shutdownDaemon(data).catch(()=>{});for(const c of connections)c.close(true);rmSync(folder,{recursive:true,force:true,maxRetries:5});});
   let phase='initial startup';
+  let daemonPid: number | undefined;
   try {
   let c=await connect();
   await c.rpc('saveSettings',{...DEFAULT_SETTINGS,terminal:{profile:process.platform==='win32'?'cmd':'bash',executable:'',args:[]}});
@@ -55,11 +56,17 @@ test('explicit full quit checkpoints running sessions; reopen resumes final nati
   await c.rpc('restoreWorkspace');assert.equal((await c.rpc<Run[]>('runs',{sessionId:shell.id})).length,2);
   assert.equal((await c.rpc<State>('state')).sessions.find(session=>session.id===agent.id)!.latestRun!.id,restored.latestRun!.id);
   assert.equal(readFileSync(marker,'utf8').trim(),'USER_INPUT_ONCE');
-  phase='ordinary shutdown and empty restart';
-  await shutdownDaemon(data);c.close(true);c=await connect();await c.rpc('restoreWorkspace');assert.equal((await completed(c)).recovery!.total,0,'Non-tray shutdown does not queue a restart');
+  daemonPid=JSON.parse(readFileSync(path.join(data,'runtime.json'),'utf8')).pid;
+  phase='ordinary shutdown';
+  await shutdownDaemon(data);c.close(true);
+  phase='connect after ordinary shutdown';
+  c=await connect();
+  daemonPid=JSON.parse(readFileSync(path.join(data,'runtime.json'),'utf8')).pid;
+  phase='restore after ordinary shutdown';
+  await c.rpc('restoreWorkspace');assert.equal((await completed(c)).recovery!.total,0,'Non-tray shutdown does not queue a restart');
   } catch(error) {
-    // Detached Windows daemons can exit before RPC delivery. Preserve evidence
-    // before fixture cleanup; never print runtime.json because it contains a token.
+    // Identify the failing daemon without printing the runtime token.
+    t.diagnostic(`Expected daemon PID ${daemonPid ?? 'unknown'}; runtime exists: ${existsSync(path.join(data,'runtime.json'))}; lock exists: ${existsSync(path.join(data,'daemon.lock'))}`);
     for(const name of ['daemon-exit.json','daemon.log']) {
       try {t.diagnostic(name+': '+readFileSync(path.join(data,name),'utf8').slice(-8192));}
       catch {t.diagnostic(name+': unavailable');}

@@ -109,16 +109,26 @@ export class GitWorkspace {
   async resolveWorktree(cwd:string,workingPath:string|null|undefined):Promise<string>{
     const canonical=await realpath(cwd);
     if(!workingPath)return canonical;
-    const expected=process.platform==='win32'?path.resolve(workingPath).toLowerCase():path.resolve(workingPath);
-    const item=(await this.worktrees(canonical)).find(value=>(process.platform==='win32'?value.workingPath.toLowerCase():value.workingPath)===expected);
-    if(!item||item.prunable)throw new Error('所选 Worktree 已不存在或不属于当前项目，请重新选择工作区');
-    return realpath(item.workingPath);
+    const normalize=(value:string)=>process.platform==='win32'?path.resolve(value).toLowerCase():path.resolve(value);
+    const expected=normalize(workingPath);
+    const active=(await this.worktrees(canonical)).filter(item=>!item.prunable);
+    const item=active.find(value=>normalize(value.workingPath)===expected);
+    if(item)return realpath(item.workingPath);
+    // Git and a directory picker can report different names for the same folder,
+    // for example a Windows 8.3 path or a symlink to an existing Worktree.
+    const target=await realpath(workingPath).catch(()=>null);
+    if(target){
+      const paths=await Promise.all(active.map(value=>realpath(value.workingPath).catch(()=>null)));
+      if(paths.some(value=>value!==null&&normalize(value)===normalize(target)))return target;
+    }
+    throw new Error('所选 Worktree 已不存在或不属于当前项目，请重新选择工作区');
   }
   async resolveCommit(cwd: string, ref: string): Promise<string> {
     const resolved = (await this.command(cwd, ['rev-parse', '--verify', '--quiet', '--end-of-options', ref + '^{commit}'], false, undefined, [0, 1])).trim();
     if (!/^[a-f0-9]{40,64}$/.test(resolved)) throw new Error('起始分支或提交不存在');
     return resolved;
   }
+
 
   async createWorktree(cwd:string,branch:string,createBranch=true,baseRef?:string):Promise<GitWorktree>{
     const status=await this.status(cwd);this.requireRepository(status);

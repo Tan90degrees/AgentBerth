@@ -81,6 +81,7 @@ export function ModalLayer(props: ModalLayerProps) {
 
   if (kind === 'session' || kind === 'editSession') {
     const creating=kind==='session',locked=!creating&&!!actionSession&&active(actionSession);
+    const boundPath = investigation?.path ?? (actionSession?.investigationId ? actionSession.worktreePath ?? actionProject?.path : undefined);
     return <Dialog {...common} variant={supportsAcp?'acp':undefined} title={investigation ? (investigation.service ? '运行验证' : '新建排查会话') : creating ? '新建项目会话' : '编辑会话'}>
       <form className="acp-session-form" onSubmit={event=>submit(event,()=>props.onSubmitSession(sessionValues()))}>
         {creating&&supportsAcp&&!investigation&&<div className="acp-mode-choice" role="group" aria-label="会话类型" data-mode={isAcp?'acp':'terminal'}>
@@ -92,7 +93,7 @@ export function ModalLayer(props: ModalLayerProps) {
             const value=event.target.value as Agent;
             patch({agent:value,service:value==='shell'?service:false,command:value==='custom'?state.settings.defaultCommand:state.agents?.find(item=>item.id===value)?.command??''});
           }}>{Object.entries(agentNames).filter(([value])=>!creating||(!supportsAcp&&!investigation)||isAcp===!!state.agents?.find(item=>item.id===value)?.acp).filter(([value])=>value==='shell'||(value!=='custom'||!!investigation)&&features.agents&&(value!=='pi'||state.apiVersion>=65)&&(!['codex','claude','opencode','pi'].includes(value)||extensionEnabled(state.extensions,'agent.'+value))).map(([value,label])=><option key={value} value={value}>{label}</option>)}</select></label>}
-          {investigation ? <div className="form-hint"><strong>{investigation.title}</strong><br/><span className="worktree-path" title={investigation.path}>{investigation.path}</span></div>
+          {boundPath ? <div className="form-hint"><strong>{investigation?.title ?? '排查工作区'}</strong><br/><span className="worktree-path" title={boundPath}>{boundPath}</span></div>
             : actionProject&&<WorktreePicker project={actionProject} enabled={connected&&state.apiVersion>=43} value={worktreePath} onChange={value=>patch({worktreePath:value})} disabled={locked}/>}
           <label>会话名称（可选）<input aria-label="会话名称" autoFocus maxLength={100} value={title} onChange={event=>patch({title:event.target.value})} placeholder={`${agentNames[agent]} 会话`}/></label>
           {!isAcp&&<div className="acp-session-terminal" data-acp-motion>

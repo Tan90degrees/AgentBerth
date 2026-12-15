@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { mkdtemp, mkdir, writeFile, readFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -94,6 +94,8 @@ async function checkInvestigations(page, { folder, root, project, session, run }
     }
     throw new Error('Timed out waiting for ' + description);
   }
+  const existingCheckout = path.join(folder, 'existing investigation worktree');
+  await git(root, 'worktree', 'add', '-b', 'investigation/existing', existingCheckout);
   const tools = await rpc('createProject', { name: 'Diagnostics fixture', path: second });
   const board = () => page.getByRole('region', { name: '排查任务', exact: true });
   const open = async () => {
@@ -105,13 +107,17 @@ async function checkInvestigations(page, { folder, root, project, session, run }
   await board().getByRole('button', { name: '＋ 新建排查任务', exact: true }).click();
   const form = page.getByRole('dialog', { name: '新建排查任务', exact: true });
   await form.getByLabel('任务名称').fill('Inspect memory');
-  await form.getByLabel('添加仓库').selectOption(project.id);
-  await form.getByLabel('添加仓库').selectOption(tools.id);
+  await form.getByLabel('添加工作区').selectOption(project.id);
+  const workspace = form.getByRole('combobox', { name: '工作区', exact: true });
+  const existingOption = workspace.locator('option').filter({ hasText: 'investigation/existing' });
+  await existingOption.waitFor({ state: 'attached' });
+  await workspace.selectOption(await existingOption.getAttribute('value'));
+  await form.getByLabel('添加工作区').selectOption(tools.id);
   await form.getByRole('button', { name: '创建排查任务', exact: true }).click();
   await form.waitFor({ state: 'hidden' });
   const codeRepo = () => detail().getByRole('region', { name: 'Worktree fixture', exact: true });
   const toolsRepo = () => detail().getByRole('region', { name: 'Diagnostics fixture', exact: true });
-  await toolsRepo().getByRole('button', { name: '新建 CLI 会话', exact: true }).waitFor({ timeout: 60000 });
+  await Promise.all([codeRepo(), toolsRepo()].map(repo => repo.getByRole('button', { name: '新建 CLI 会话', exact: true }).waitFor({ timeout: 60000 })));
 
   const task = (await rpc('investigations', { action: 'list' })).find(item => item.title === 'Inspect memory');
   const checkout = task.repos.find(item => item.projectId === project.id).checkout.path;
@@ -125,6 +131,8 @@ async function checkInvestigations(page, { folder, root, project, session, run }
   ), 'the task CLI to start');
   const id = terminal.id;
   assert.equal(terminal.worktreePath, checkout);
+  assert.equal(checkout, await realpath(existingCheckout));
+  assert.equal(terminal.investigationId, task.id);
   await page.waitForFunction(id => document.querySelector('.workbench-header')?.getAttribute('data-session-id') === id, id);
 
   await open();
@@ -156,6 +164,7 @@ async function checkInvestigations(page, { folder, root, project, session, run }
   await detail().getByLabel('排查笔记').fill('Needs follow-up');
   await detail().getByLabel('排查笔记').press('Control+s');
   await until(async () => (await rpc('investigations', { action: 'list' })).some(item => item.id === task.id && item.notes === 'Needs follow-up'), 'saved task notes');
+  await detail().getByLabel('排查笔记').fill('缓存误命中，重查索引配置。');
   const confirm = page.waitForEvent('dialog');
   const archive = detail().getByRole('button', { name: '归档任务', exact: true }).click();
   const dialog = await confirm;
@@ -165,11 +174,51 @@ async function checkInvestigations(page, { folder, root, project, session, run }
   await detail().waitFor({ state: 'hidden' });
   await board().getByRole('button', { name: '已归档', exact: true }).click();
   await detail().getByRole('button', { name: '重新打开任务', exact: true }).waitFor();
+  await board().getByRole('button', { name: '排查经验', exact: true }).click();
+  const experience = page.getByRole('dialog', { name: '排查经验', exact: true });
+  await experience.getByRole('textbox', { name: '搜索经验' }).fill('缓存误命中');
+  await experience.getByRole('button', { name: /Inspect memory.*待验证线索/ }).click();
+  await experience.getByText('缓存误命中，重查索引配置。', { exact: true }).waitFor();
+  await experience.getByText('失败 · 退出码 7', { exact: true }).waitFor();
+  await experience.getByRole('button', { name: '查看来源任务', exact: true }).click();
+  await experience.waitFor({ state: 'hidden' });
+  await detail().getByRole('button', { name: '将笔记标为已确认', exact: true }).click();
+  await detail().getByRole('button', { name: '撤回结论确认', exact: true }).waitFor();
+  await board().getByRole('button', { name: '＋ 新建排查任务', exact: true }).click();
+  await form.getByLabel('任务名称').fill('Inspect memory again');
+  await form.getByLabel('添加工作区').selectOption(project.id);
+  await existingOption.waitFor({ state: 'attached' });
+  await workspace.selectOption(await existingOption.getAttribute('value'));
+  await form.getByRole('button', { name: '创建排查任务', exact: true }).click();
+  await form.waitFor({ state: 'hidden' });
+  const related = board().getByRole('region', { name: '可复用的排查经验', exact: true });
+  await related.getByRole('button', { name: 'Inspect memory', exact: true }).click();
+  await experience.getByRole('button', { name: '引用到当前任务', exact: true }).click();
+  await experience.getByRole('button', { name: '移除引用', exact: true }).waitFor();
+  await experience.getByRole('button', { name: '关闭对话框', exact: true }).click();
+  await related.getByRole('heading', { name: '已引用经验', exact: true }).waitFor();
   assert.equal(await readFile(path.join(checkout, 'base.txt'), 'utf8'), 'task modification');
   const latest = (await rpc('state', {})).sessions.find(item => item.id === session.id).latestRun;
   assert.equal(latest.id, run.id);
   assert.equal(latest.status, 'running');
-  console.log('Investigation smoke: two repositories, live CLI reattachment, isolated Git changes, validation result and archive passed');
+
+  const followup = board().getByRole('article', { name: 'Inspect memory again', exact: true });
+  await followup.getByRole('button', { name: '新建 CLI 会话', exact: true }).click();
+  await cli.getByLabel('会话名称').fill('Follow-up CLI');
+  await cli.getByRole('button', { name: '创建并启动' }).click();
+  await cli.waitFor({ state: 'hidden' });
+  const followupRun = await until(async () => (await rpc('state', {})).sessions.find(
+    item => item.title === 'Follow-up CLI' && item.latestRun?.status === 'running'
+  ), 'the follow-up CLI to start');
+  assert.equal(followupRun.worktreePath, checkout);
+  assert.notEqual(followupRun.investigationId, task.id);
+  await page.locator('.workbench-header').getByRole('img', { name: '运行中', exact: true }).waitFor();
+  await page.getByRole('button', { name: '返回排查任务', exact: true }).click();
+  await followup.waitFor();
+  await followup.getByRole('button', { name: /Follow-up CLI.*运行中/ }).waitFor();
+  assert.equal(await followup.getByRole('button', { name: /Isolation CLI/ }).count(), 0);
+  assert.equal((await rpc('state', {})).sessions.find(item => item.id === terminal.id).latestRun.id, terminal.latestRun.id);
+  console.log('Investigation smoke: existing workspaces, experience reuse and concurrent task sessions passed');
 }
 
 if(process.argv[1]&&fileURLToPath(import.meta.url)===path.resolve(process.argv[1])){

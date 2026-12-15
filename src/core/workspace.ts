@@ -53,7 +53,11 @@ export function mount(ctx:Context,server:DaemonServer){
         const project = host.store.project(request.params.projectId);
         const worktreePath = request.params.worktreePath ? await host.resolveWorkspace(project.id,project.path, request.params.worktreePath) : null;
         if (host.worktreeBusy.has(request.params.projectId)) throw new Error('Worktree 删除期间请稍后创建会话');
-        const session = host.store.createSession(request.params.projectId, request.params.title, request.params.agent, request.params.command, request.params.terminal, request.params.remote, worktreePath,request.params.requestId,request.params.service);
+        if (request.params.investigationId) {
+          if (request.params.remote) throw new Error('排查会话必须使用本机工作区');
+          host.store.requireInvestigationWorkspace(request.params.investigationId, project.id, worktreePath ?? await directory(project.path), true);
+        }
+        const session = host.store.createSession(request.params.projectId, request.params.title, request.params.agent, request.params.command, request.params.terminal, request.params.remote, worktreePath,request.params.requestId,request.params.service,request.params.investigationId);
         host.changed(); return session;
       }
       case 'updateSession': {
@@ -66,6 +70,10 @@ export function mount(ctx:Context,server:DaemonServer){
         if (remote && request.params.worktreePath) throw new Error('SSH 会话不能绑定本机 Worktree');
         const project = host.store.project(previous.projectId);
         const worktreePath = request.params.worktreePath ? await host.resolveWorkspace(project.id,project.path, request.params.worktreePath) : null;
+        if (previous.investigationId) {
+          if (remote) throw new Error('排查会话必须使用本机工作区');
+          host.store.requireInvestigationWorkspace(previous.investigationId, project.id, worktreePath ?? await directory(project.path));
+        }
         if (host.worktreeBusy.has(previous.projectId)) throw new Error('Worktree 删除期间请稍后编辑会话');
         const launchChanged = service !== !!previous.service || JSON.stringify(remote) !== JSON.stringify(previous.remote ?? null) || agent !== previous.agent || command !== previous.command || JSON.stringify(terminal) !== JSON.stringify(previous.terminal) || (previous.worktreePath ?? null) !== worktreePath;
         if (launchChanged) host.requireIdle(sessionId);

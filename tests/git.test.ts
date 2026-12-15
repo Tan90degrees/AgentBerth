@@ -3,15 +3,19 @@ import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {promisify} from 'node:util';
-import {mkdtemp,mkdir,writeFile,readFile,rm,realpath} from 'node:fs/promises';
+import {mkdtemp,mkdir,writeFile,readFile,rm,realpath,symlink} from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import {GitWorkspace,parseGitStatus,gitMessage} from '../src/daemon/git';
 import {DaemonServer} from '../src/daemon/server';
+import {Store} from '../src/daemon/store';
 import {DaemonConnection} from '../src/main/connection';
 import type {Attachment,GitOperation,GitStatus,GitResult,GitWorktree,Project,Session,Run,State} from '../src/shared/protocol';
 
-import type { Investigation, InvestigationInspection, InvestigationRequest } from '../src/shared/investigations';
+import type {
+  Investigation, InvestigationExperience, InvestigationExperienceLinks, InvestigationExperiencePage,
+  InvestigationInspection, InvestigationRequest,
+} from '../src/shared/investigations';
 
 const execute=promisify(execFile);
 async function git(cwd:string,...args:string[]){return(await execute('git',['-c','core.autocrlf=false','-c','commit.gpgsign=false','-C',cwd,...args],{encoding:'utf8',windowsHide:true})).stdout.trim();}
@@ -196,66 +200,153 @@ test('Worktree RPCs persist session association, launch in the selected director
   }
 });
 
-test('investigations isolate parallel checkouts, resume partial setup and preserve user work across archive and restart', { timeout: 60000 }, async t => {
-  const { dir, a, b } = await fixture(t);
+test('investigations bind existing folders and Worktrees, preserve legacy checkouts and separate concurrent sessions', { timeout: 60000 }, async t => {
+  const { dir, a } = await fixture(t);
+  const folder = path.join(dir, '排查目录');
+  const checkout = path.join(dir, 'existing worktree');
+  const alias = path.join(dir, 'worktree alias');
+  await mkdir(folder);
+  await git(a, 'worktree', 'add', '-b', 'diagnostics/existing', checkout);
+  await symlink(await realpath(checkout), alias, process.platform === 'win32' ? 'junction' : 'dir');
   const data = path.join(dir, 'investigation-data');
+  const legacyId = randomUUID();
+  const store = new Store(data);
+  const code = store.createProject('Code', await realpath(a));
+  const work = store.createProject('Workspace', await realpath(folder));
+  const oldCheckout = { path: await realpath(a), root: await realpath(a), branch: 'main' };
+  store.saveInvestigation({ id: legacyId, title: 'Previous clone task', notes: 'old notes', createdAt: new Date().toISOString(), archived: false,
+    repos: [{ projectId: code.id, projectName: code.name, projectPath: code.path, mode: 'clone', remote: '/old.git', checkout: oldCheckout }] });
+  store.close();
+
   let server = new DaemonServer(data);
   let connection = await DaemonConnection.open(await server.listen(), () => {});
   const investigate = <T = Investigation>(params: InvestigationRequest) => connection.rpc<T>('investigations', params);
+  const create = (title: string, repos: Extract<InvestigationRequest, { action: 'create' }>['repos']) =>
+    investigate({ action: 'create', taskId: randomUUID(), title, repos });
+  const prepare = (task: Investigation, projectId: string) => investigate({ action: 'prepare', taskId: task.id, projectId });
   try {
-    const code = await connection.rpc<Project>('createProject', { name: 'Code', path: a });
-    const tools = await connection.rpc<Project>('createProject', { name: 'Tools', path: b });
-    const firstId = randomUUID(), secondId = randomUUID();
-    const codeHead = await git(a, 'rev-parse', 'HEAD');
-    const first = await investigate({ action: 'create', taskId: firstId, title: 'Memory', repos: [
-      { projectId: code.id, mode: 'new', baseRef: codeHead },
-      { projectId: tools.id, mode: 'new', baseRef: 'refs/heads/diagnostics' },
-    ] });
-    await investigate({ action: 'create', taskId: secondId, title: 'Rendering', repos: [{ projectId: code.id, mode: 'new' }] });
-    const firstReady = await investigate({ action: 'prepare', taskId: first.id, projectId: code.id });
-    const secondReady = await investigate({ action: 'prepare', taskId: secondId, projectId: code.id });
-    const left = firstReady.repos[0].checkout!, right = secondReady.repos[0].checkout!;
-    assert.ok(left.branch && right.branch && left.branch !== right.branch);
-    const failed = await investigate({ action: 'prepare', taskId: first.id, projectId: tools.id });
-    assert.equal(failed.repos[0].checkout?.path, left.path);
-    assert.match(failed.repos[1].error ?? '', /起始分支或提交不存在/);
-    await git(b, 'branch', 'diagnostics', 'HEAD');
-    const ready = await investigate({ action: 'prepare', taskId: first.id, projectId: tools.id });
-    assert.ok(ready.repos[1].checkout?.path);
-    assert.equal(ready.repos[1].error, undefined);
-    await writeFile(path.join(left.path, 'base.txt'), 'left\n');
-    await writeFile(path.join(right.path, 'base.txt'), 'right\n');
-    assert.equal(await readFile(path.join(a, 'base.txt'), 'utf8'), 'base\n');
-    assert.equal(await git(a, 'rev-parse', 'HEAD'), codeHead);
-    assert.equal(await readFile(path.join(right.path, 'base.txt'), 'utf8'), 'right\n');
-    assert.equal((await investigate<InvestigationInspection>({ action: 'inspect', taskId: first.id, projectId: code.id })).changes, 1);
-    assert.deepEqual((await investigate({ action: 'prepare', taskId: first.id, projectId: code.id })).repos[0].checkout, left);
-
-    const shell = await connection.rpc<Session>('createSession', { projectId: code.id, title: 'Memory shell', agent: 'shell', worktreePath: left.path });
-    const run = await connection.rpc<Run>('start', { sessionId: shell.id, cols: 100, rows: 30 });
-    await investigate({ action: 'saveNotes', taskId: first.id, notes: 'Observed in Code', expected: '' });
+    await assert.rejects(connection.rpc('investigations', { action: 'create', taskId: randomUUID(), title: 'Automatic clone',
+      repos: [{ projectId: code.id, mode: 'clone', remote: '/old.git' }] }), /请求参数/);
+    const selectFolder = { projectId: work.id, mode: 'workspace' as const, worktreePath: null };
+    const [first, second] = await Promise.all([
+      create('First', [selectFolder, { projectId: code.id, mode: 'workspace', worktreePath: alias }]),
+      create('Second', [selectFolder]),
+    ]);
+    await Promise.all([prepare(first, work.id), prepare(first, code.id), prepare(second, work.id)]);
+    for (const item of (await investigate({ action: 'get', taskId: first.id })).repos) assert.ok(item.checkout, item.error);
+    assert.deepEqual((await investigate<InvestigationInspection>({ action: 'inspect', taskId: first.id, projectId: work.id })).changes, null);
+    assert.equal((await investigate<InvestigationInspection>({ action: 'inspect', taskId: first.id, projectId: code.id })).branch, 'diagnostics/existing');
+    assert.equal((await investigate<InvestigationInspection>({ action: 'inspect', taskId: legacyId, projectId: code.id })).path, oldCheckout.path);
+    assert.equal((await connection.rpc<GitWorktree[]>('gitWorktrees', { projectId: code.id })).length, 2);
+    const start = async (task: Investigation) => {
+      const session = await connection.rpc<Session>('createSession', { projectId: work.id, investigationId: task.id, title: task.title, agent: 'shell' });
+      const run = await connection.rpc<Run>('start', { sessionId: session.id, cols: 100, rows: 30 });
+      return { session, run };
+    };
+    const both = await Promise.all([start(first), start(second)]);
+    assert.notEqual(both[0].run.id, both[1].run.id);
+    assert.deepEqual(both.map(({ session }) => session.investigationId), [first.id, second.id]);
+    await assert.rejects(connection.rpc('createSession', { projectId: code.id, investigationId: second.id, title: 'Wrong folder', agent: 'shell' }), /任务所选的工作区/);
     const archived = await investigate({ action: 'archive', taskId: first.id, archived: true });
     assert.equal(archived.archived, true);
-    assert.equal((await connection.rpc<State>('state')).sessions.find(item => item.id === shell.id)?.latestRun?.id, run.id);
-    assert.equal(await readFile(path.join(left.path, 'base.txt'), 'utf8'), 'left\n');
-    await connection.rpc('stop', { sessionId: shell.id });
-
-    const imported = randomUUID();
-    await investigate({ action: 'create', taskId: imported, title: 'Existing checkout', repos: [{ projectId: code.id, mode: 'existing', worktreePath: right.path }] });
-    assert.match((await investigate({ action: 'prepare', taskId: imported, projectId: code.id })).repos[0].error ?? '', /已关联/);
-    const clone = randomUUID();
-    await investigate({ action: 'create', taskId: clone, title: 'Existing clone', repos: [{ projectId: tools.id, mode: 'existing', worktreePath: null }] });
-    assert.equal((await investigate({ action: 'prepare', taskId: clone, projectId: tools.id })).repos[0].checkout?.path, await realpath(b));
+    const sessions = (await connection.rpc<State>('state')).sessions;
+    for (const { session, run } of both) {
+      assert.equal(sessions.find(item => item.id === session.id)?.latestRun?.id, run.id);
+      await connection.rpc('stop', { sessionId: session.id });
+    }
+    await connection.rpc('updateProject', { projectId: work.id, name: work.name, path: dir });
+    await assert.rejects(connection.rpc('start', { sessionId: both[1].session.id, cols: 100, rows: 30 }), /任务所选的工作区/);
+    await connection.rpc('updateProject', { projectId: work.id, name: work.name, path: folder });
 
     connection.close();
     await server.close();
     server = new DaemonServer(data);
     connection = await DaemonConnection.open(await server.listen(), () => {});
-    const restored = (await investigate<Investigation[]>({ action: 'list' })).find(item => item.id === first.id)!;
-    assert.equal(restored.notes, 'Observed in Code');
-    assert.equal(restored.archived, true);
-    assert.deepEqual(restored.repos[0].checkout, left);
-    assert.equal((await investigate({ action: 'archive', taskId: first.id, archived: false })).archived, false);
+    const legacy = await investigate({ action: 'get', taskId: legacyId });
+    assert.equal(legacy.notes, 'old notes');
+    assert.deepEqual(legacy.repos[0].checkout, oldCheckout);
+    const reopened = (await connection.rpc<State>('state')).sessions;
+    assert.deepEqual(both.map(({ session }) => reopened.find(item => item.id === session.id)?.investigationId), [first.id, second.id]);
+  } finally {
+    connection.close();
+    await server.close();
+  }
+});
+
+test('investigation experience captures real validation results and ranks reusable conclusions after restart', { timeout: 60000 }, async t => {
+  const { dir, a, b } = await fixture(t);
+  const data = path.join(dir, 'experience-data');
+  let server = new DaemonServer(data);
+  let connection = await DaemonConnection.open(await server.listen(), () => {});
+  const investigate = <T = Investigation>(params: InvestigationRequest) => connection.rpc<T>('investigations', params);
+  const search = (query: string, projectId?: string, confirmedOnly = false) =>
+    investigate<InvestigationExperiencePage>({ action: 'searchExperience', query, projectId, confirmedOnly, offset: 0 });
+  try {
+    const code = await connection.rpc<Project>('createProject', { name: 'Runtime', path: a });
+    const other = await connection.rpc<Project>('createProject', { name: 'Tools', path: b });
+    const sourceId = randomUUID(), targetId = randomUUID(), legacyId = randomUUID();
+    await investigate({ action: 'create', taskId: sourceId, title: 'Worker 内存泄漏', repos: [{ projectId: code.id, mode: 'workspace', worktreePath: null }] });
+    const prepared = await investigate({ action: 'prepare', taskId: sourceId, projectId: code.id });
+    assert.equal(prepared.repos[0].checkout?.path, await realpath(a));
+    await investigate({ action: 'create', taskId: targetId, title: 'Worker 内存泄漏复查', repos: [{ projectId: code.id, mode: 'workspace', worktreePath: null }] });
+    await investigate({ action: 'prepare', taskId: targetId, projectId: code.id });
+    const validation = await connection.rpc<Session>('createSession', {
+      projectId: code.id, investigationId: sourceId, title: '检查内存回落', agent: 'shell', service: true, command: 'exit 7',
+      terminal: { profile: process.platform === 'win32' ? 'cmd' : 'bash', executable: '', args: [] },
+    });
+    const run = await connection.rpc<Run>('start', { sessionId: validation.id, cols: 100, rows: 30 });
+    const notes = '队列缓存保留大对象。清空引用后重新验证。';
+    assert.equal((await search('内存泄漏')).total, 0);
+    await assert.rejects(investigate({ action: 'archive', taskId: sourceId, archived: true, draft: { notes, expected: '过时的版本' } }), /其他窗口/);
+    assert.equal((await investigate({ action: 'get', taskId: sourceId })).archived, false);
+    await investigate({ action: 'archive', taskId: sourceId, archived: true, draft: { notes, expected: '' } });
+    const deadline = Date.now() + 15000;
+    let experience: InvestigationExperience | null;
+    do {
+      experience = await investigate<InvestigationExperience | null>({ action: 'getExperience', taskId: sourceId });
+      if (experience?.validationResults.length) break;
+      assert.ok(Date.now() < deadline, 'Validation outcome did not reach investigation experience');
+      await new Promise(resolve => setTimeout(resolve, 50));
+    } while (true);
+    assert.equal(experience!.notes, notes);
+    assert.equal(experience!.confirmed, false);
+    assert.equal(experience!.validationResults[0].runId, run.id);
+    assert.equal(experience!.validationResults[0].exitCode, 7);
+    assert.equal((await investigate({ action: 'get', taskId: targetId })).validationResults, undefined);
+    assert.equal('command' in experience!.validationResults[0], false);
+    assert.deepEqual(experience!.repos, [{ id: code.id, name: 'Runtime' }]);
+    assert.equal((await search('缓存 引用', code.id)).items[0]?.taskId, sourceId);
+    assert.equal((await search('退出码 7')).items[0]?.taskId, sourceId);
+    assert.equal((await search('内存', other.id)).total, 0);
+    assert.equal((await search('内存', undefined, true)).total, 0);
+    await investigate({ action: 'confirmExperience', taskId: sourceId, confirmed: true, expectedNotes: notes });
+    assert.equal((await search('内存', undefined, true)).total, 1);
+
+    // A database from the previous API has archived notes without experience metadata.
+    server.gitCorePort().store.saveInvestigation({ id: legacyId, title: 'Worker 内存泄漏', archived: true,
+      createdAt: new Date().toISOString(), notes: '待排除页缓存', repos: [{ mode: 'new', projectId: other.id, projectName: other.name, projectPath: other.path }] });
+    const related = await investigate<InvestigationExperienceLinks>({ action: 'relatedExperience', taskId: targetId });
+    assert.equal(related.related[0]?.taskId, sourceId);
+    assert.ok(related.related.some(entry => entry.taskId === legacyId && !entry.confirmed));
+    await assert.rejects(investigate({ action: 'referenceExperience', taskId: targetId, sourceId: targetId, linked: true }), /同一个任务/);
+    for (let i = 0; i < 2; i++) await investigate({ action: 'referenceExperience', taskId: targetId, sourceId, linked: true });
+    assert.equal((await search('内存泄漏')).items.find(entry => entry.taskId === sourceId)?.referenceCount, 1);
+    const linked = await investigate<InvestigationExperienceLinks>({ action: 'relatedExperience', taskId: targetId });
+    assert.deepEqual(linked.references.map(entry => entry.taskId), [sourceId]);
+    assert.ok(!linked.related.some(entry => entry.taskId === sourceId));
+    await investigate({ action: 'saveNotes', taskId: sourceId, notes: notes + ' 仍需复测。', expected: notes });
+    assert.equal((await search('内存泄漏', code.id, true)).total, 0, 'Editing invalidates confirmation of the previous conclusion');
+    await connection.rpc('deleteSession', { sessionId: validation.id });
+
+    connection.close();
+    await server.close();
+    server = new DaemonServer(data);
+    connection = await DaemonConnection.open(await server.listen(), () => {});
+    const restored = await investigate<InvestigationExperience>({ action: 'getExperience', taskId: sourceId });
+    assert.equal(restored.referenceCount, 1);
+    assert.equal(restored.validationResults[0].exitCode, 7, 'The validation summary outlives the raw run and session');
+    await investigate({ action: 'referenceExperience', taskId: targetId, sourceId, linked: false });
+    assert.equal((await search('内存泄漏')).items.find(entry => entry.taskId === sourceId)?.referenceCount, 0);
   } finally {
     connection.close();
     await server.close();
