@@ -108,7 +108,7 @@ async function checkInvestigations(page, { folder, root, project, session, run }
   const form = page.getByRole('dialog', { name: '新建排查任务', exact: true });
   await form.getByLabel('任务名称').fill('Inspect memory');
   await form.getByLabel('添加工作区').selectOption(project.id);
-  const workspace = form.getByRole('group', { name: 'Worktree fixture', exact: true }).getByLabel('工作区', { exact: true });
+  const workspace = form.getByRole('combobox', { name: '工作区', exact: true });
   const existingOption = workspace.locator('option').filter({ hasText: 'investigation/existing' });
   await existingOption.waitFor({ state: 'attached' });
   await workspace.selectOption(await existingOption.getAttribute('value'));

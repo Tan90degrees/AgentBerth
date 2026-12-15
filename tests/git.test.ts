@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {promisify} from 'node:util';
-import {mkdtemp,mkdir,writeFile,readFile,rm,realpath} from 'node:fs/promises';
+import {mkdtemp,mkdir,writeFile,readFile,rm,realpath,symlink} from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import {GitWorkspace,parseGitStatus,gitMessage} from '../src/daemon/git';
@@ -204,8 +204,10 @@ test('investigations bind existing folders and Worktrees, preserve legacy checko
   const { dir, a } = await fixture(t);
   const folder = path.join(dir, '排查目录');
   const checkout = path.join(dir, 'existing worktree');
+  const alias = path.join(dir, 'worktree alias');
   await mkdir(folder);
   await git(a, 'worktree', 'add', '-b', 'diagnostics/existing', checkout);
+  await symlink(await realpath(checkout), alias, process.platform === 'win32' ? 'junction' : 'dir');
   const data = path.join(dir, 'investigation-data');
   const legacyId = randomUUID();
   const store = new Store(data);
@@ -227,10 +229,11 @@ test('investigations bind existing folders and Worktrees, preserve legacy checko
       repos: [{ projectId: code.id, mode: 'clone', remote: '/old.git' }] }), /请求参数/);
     const selectFolder = { projectId: work.id, mode: 'workspace' as const, worktreePath: null };
     const [first, second] = await Promise.all([
-      create('First', [selectFolder, { projectId: code.id, mode: 'workspace', worktreePath: checkout }]),
+      create('First', [selectFolder, { projectId: code.id, mode: 'workspace', worktreePath: alias }]),
       create('Second', [selectFolder]),
     ]);
     await Promise.all([prepare(first, work.id), prepare(first, code.id), prepare(second, work.id)]);
+    for (const item of (await investigate({ action: 'get', taskId: first.id })).repos) assert.ok(item.checkout, item.error);
     assert.deepEqual((await investigate<InvestigationInspection>({ action: 'inspect', taskId: first.id, projectId: work.id })).changes, null);
     assert.equal((await investigate<InvestigationInspection>({ action: 'inspect', taskId: first.id, projectId: code.id })).branch, 'diagnostics/existing');
     assert.equal((await investigate<InvestigationInspection>({ action: 'inspect', taskId: legacyId, projectId: code.id })).path, oldCheckout.path);

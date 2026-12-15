@@ -42,7 +42,7 @@ function SourceFields({ source, project, onChange }: { source: Source; project: 
   }, [id, path]);
 
   return worktrees.length ? <label>工作区
-    <select value={source.worktreePath ?? ''} onChange={event => onChange({ ...source, worktreePath: event.target.value || null })}>
+    <select aria-label="工作区" value={source.worktreePath ?? ''} onChange={event => onChange({ ...source, worktreePath: event.target.value || null })}>
       <option value="">项目目录 · {path}</option>
       {worktrees.map(item => <option key={item.path} value={item.workingPath}>{item.branch ?? '游离 HEAD'} · {item.workingPath}</option>)}
     </select>
