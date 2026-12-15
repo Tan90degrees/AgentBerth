@@ -701,7 +701,11 @@ export class DaemonServer {
   private async spawn(sessionId: string, resume: boolean, cols: number, rows: number, remoteOwner?: 'user'|'agent'): Promise<Run> {
     const session = this.store.session(sessionId);
     const project = this.store.project(session.projectId);
-    const projectPath = session.remote || !session.worktreePath ? project.path : await this.resolveWorkspace(session.projectId,project.path, session.worktreePath);
+    let projectPath = session.remote || !session.worktreePath ? project.path : await this.resolveWorkspace(session.projectId,project.path, session.worktreePath);
+    if (session.investigationId) {
+      projectPath = await directory(projectPath);
+      this.store.requireInvestigationWorkspace(session.investigationId, project.id, projectPath);
+    }
     const acpDefinition=this.store.agents().find(agent=>agent.id===session.agent&&agent.acp);
     if(acpDefinition){if(session.remote||project.remoteWorkspace)throw new Error('ACP 接入目前仅支持本机项目，请使用本机 ACP 会话');return this.acp.start(session,acpDefinition,await directory(projectPath),cols,rows);}
     const version = this.agentVersion(session.agent);

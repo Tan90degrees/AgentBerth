@@ -54,6 +54,7 @@
 .investigation-sources { display: grid; gap: 8px; max-height: min(44vh, 400px); overflow: auto; }
 .investigation-source { display: grid; gap: 7px; min-width: 0; border: 1px solid var(--border); border-radius: var(--radius-md); padding: 8px 12px; }
 .investigation-source legend { overflow-wrap: anywhere; }
+.investigation-source-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-muted); }
 .investigation-source > button { justify-self: end; }
 .investigation-add { align-items: end; }
 .investigation-related { display: grid; gap: 6px; padding-top: 10px; border-top: 1px solid var(--border); }

@@ -4,20 +4,18 @@ import { Dialog } from './Dialog';
 import { ExperienceDialog, RelatedExperience, investigationError as message, investigationRpc as rpc } from './InvestigationExperience';
 import { readStored, saveStored } from './storage';
 import { isLiveSession } from './session-tabs';
-import type { GitStatus, GitWorktree, Project, Session } from '../shared/protocol';
+import type { GitWorktree, Project, Session } from '../shared/protocol';
 import type { Investigation, InvestigationInspection, InvestigationRepo, InvestigationRequest } from '../shared/investigations';
 import { matchesQuery } from './QuickSwitcher';
 import './investigations.css';
 
 type CreateTask = Extract<InvestigationRequest, { action: 'create' }>;
 type Source = CreateTask['repos'][number];
-type ProjectSource = Exclude<Source, { mode: 'clone' }>;
 type RepoRead = { info: InvestigationInspection } | { error: string };
 type TaskLink = Pick<Investigation, 'id' | 'title' | 'archived'>;
 
 const selectionKey = 'berth.investigation';
 const notesKey = 'berth.investigationNotesDrafts';
-const workDirectoryKey = 'berth.investigationWorkDirectory';
 type NotesDraft = { notes: string; expected: string };
 
 function loadNotesDrafts(): Record<string, NotesDraft> {
@@ -30,92 +28,52 @@ function loadNotesDrafts(): Record<string, NotesDraft> {
 }
 const maxRepos = 16;
 
-function SourceFields({ source, project, onChange }: { source: ProjectSource; project: Project; onChange: (source: Source) => void }) {
+function SourceFields({ source, project, onChange }: { source: Source; project: Project; onChange: (source: Source) => void }) {
   const { id, path } = project;
-  const [metadata, setMetadata] = useState<GitStatus>();
   const [worktrees, setWorktrees] = useState<GitWorktree[]>([]);
-  const [error, setError] = useState('');
-  const [loading, setLoading] = useState(true);
   useEffect(() => {
     let cancelled = false;
-    setLoading(true);
-    setError('');
-    void (async () => {
-      try {
-        if (source.mode === 'new') {
-          const status = await window.berth.rpc<GitStatus>('gitStatus', { projectId: id, worktreePath: null });
-          if (cancelled) return;
-          setMetadata(status);
-          if (status.kind !== 'repository') setError(status.message ?? '此目录不是 Git 仓库');
-        } else {
-          const items = await window.berth.rpc<GitWorktree[]>('gitWorktrees', { projectId: id });
-          if (!cancelled) setWorktrees(items.filter(item => !item.prunable && item.workingPath !== path));
-        }
-      } catch (reason) {
-        if (!cancelled) setError(message(reason));
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    })();
+    void window.berth.rpc<GitWorktree[]>('gitWorktrees', { projectId: id }).then(items => {
+      if (!cancelled) setWorktrees(items.filter(item => !item.prunable && item.workingPath !== path));
+    }, () => {
+      if (!cancelled) setWorktrees([]);
+    });
     return () => { cancelled = true; };
-  }, [source.mode, id, path]);
+  }, [id, path]);
 
-  return <>
-    <label>工作区来源
-      <select value={source.mode} onChange={event => onChange(event.target.value === 'new'
-        ? { projectId: id, mode: 'new' }
-        : { projectId: id, mode: 'existing', worktreePath: null })}>
-        <option value="new">创建独立 Worktree</option>
-        <option value="existing">接入现有目录</option>
-      </select>
-    </label>
-    {source.mode === 'new' ? <label>基线分支或提交
-      <input list={'investigation-refs-' + id} maxLength={255} placeholder={metadata?.branch ? '当前 HEAD · ' + metadata.branch : '当前 HEAD'}
-        value={source.baseRef ?? ''} onChange={event => onChange({ ...source, baseRef: event.target.value || undefined })}/>
-      <datalist id={'investigation-refs-' + id}>
-        {metadata?.branches.map(branch => <option key={branch} value={'refs/heads/' + branch}>{branch}</option>)}
-        {metadata?.remoteBranches?.map(item => <option key={item.ref} value={item.ref}>{item.remote}/{item.branch}</option>)}
-      </datalist>
-    </label> : <label>已有工作区
-      <select value={source.worktreePath ?? ''} onChange={event => onChange({ ...source, worktreePath: event.target.value || null })}>
-        <option value="">项目目录 · {path}</option>
-        {worktrees.map(item => <option key={item.path} value={item.workingPath}>{item.branch ?? '游离 HEAD'} · {item.workingPath}</option>)}
-      </select>
-    </label>}
-    {loading && <small role="status">正在读取 Git 引用…</small>}
-    {error && <small role="status">{error}</small>}
-  </>;
+  return worktrees.length ? <label>工作区
+    <select value={source.worktreePath ?? ''} onChange={event => onChange({ ...source, worktreePath: event.target.value || null })}>
+      <option value="">项目目录 · {path}</option>
+      {worktrees.map(item => <option key={item.path} value={item.workingPath}>{item.branch ?? '游离 HEAD'} · {item.workingPath}</option>)}
+    </select>
+  </label> : <code className="investigation-source-path" title={path}>{path}</code>;
 }
 
-function CreateInvestigation({ projects, connected, cloneEnabled, opener, onCreated, onClose }: {
-  projects: Project[]; connected: boolean; cloneEnabled: boolean; opener: HTMLElement | null;
+function CreateInvestigation({ projects, connected, workspaceBindingEnabled, opener, onCreated, onClose }: {
+  projects: Project[]; connected: boolean; workspaceBindingEnabled: boolean; opener: HTMLElement | null;
   onCreated: (task: Investigation) => void; onClose: () => void;
 }) {
   const [id] = useState(() => crypto.randomUUID());
   const [title, setTitle] = useState('');
   const [sources, setSources] = useState<Source[]>([]);
   const [extraProjects, setExtraProjects] = useState<Project[]>([]);
-  const [workingDirectory, setWorkingDirectory] = useState(() => readStored(workDirectoryKey) ?? '');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const available = [...projects, ...extraProjects.filter(item => !projects.some(project => project.id === item.id))];
   const selected = available.filter(item => !sources.some(source => source.projectId === item.id));
   const locked = busy || !connected;
-  const wantsClone = sources.some(source => source.mode === 'clone');
-  const valid = title.trim() && sources.length > 0 && (!wantsClone || (workingDirectory.trim()
-    && sources.every(source => source.mode !== 'clone' || source.remote.trim())));
+  const valid = !!title.trim() && sources.length > 0;
   const add = (projectId: string) => setSources(values =>
     values.length >= maxRepos || values.some(source => source.projectId === projectId) ? values : [
-      ...values, { projectId, mode: 'new' },
+      ...values, { projectId, mode: workspaceBindingEnabled ? 'workspace' : 'existing', worktreePath: null },
     ]);
 
-  async function chooseDirectory(register: boolean) {
+  async function chooseDirectory() {
     setBusy(true);
     setError('');
     try {
       const path = await window.berth.chooseDirectory();
       if (!path) return;
-      if (!register) { setWorkingDirectory(path); return; }
       const project = await window.berth.rpc<Project>('createProject', { name: path.split(/[\\/]/).filter(Boolean).at(-1)?.slice(0, 100) || '项目', path });
       setExtraProjects(previous => [...previous.filter(item => item.id !== project.id), project]);
       add(project.id);
@@ -132,14 +90,7 @@ function CreateInvestigation({ projects, connected, cloneEnabled, opener, onCrea
     setBusy(true);
     setError('');
     try {
-      const created = await rpc<Investigation>({
-        action: 'create', taskId: id, title,
-        ...(wantsClone ? { workingDirectory: workingDirectory.trim() } : {}),
-        repos: sources.map(source => source.mode === 'clone' ? { ...source, remote: source.remote.trim(), branch: source.branch?.trim() || undefined }
-          : source.mode === 'new' ? { ...source, baseRef: source.baseRef?.trim() || undefined } : source),
-      });
-      if (wantsClone) saveStored(workDirectoryKey, workingDirectory.trim());
-      onCreated(created);
+      onCreated(await rpc<Investigation>({ action: 'create', taskId: id, title, repos: sources }));
     } catch (reason) {
       setError(message(reason));
     } finally {
@@ -150,49 +101,37 @@ function CreateInvestigation({ projects, connected, cloneEnabled, opener, onCrea
   return <Dialog title="新建排查任务" busy={busy} dirty={!!(title || sources.length)} error={error} onClose={onClose} returnFocus={opener} variant="acp-wide">
     <form onSubmit={event => void submit(event)}>
       <label>任务名称<input autoFocus required maxLength={100} value={title} onChange={event => setTitle(event.target.value)} placeholder="例如 Worker 轮换后内存不回落"/></label>
-      {wantsClone && <div className="investigation-add">
-        <label>工作目录<input required maxLength={4096} value={workingDirectory} placeholder="选择用于存放本次克隆的目录"
-          onChange={event => setWorkingDirectory(event.target.value)}/></label>
-        <button type="button" className="subtle" disabled={locked} onClick={() => void chooseDirectory(false)}>选择工作目录</button>
-      </div>}
       <div className="investigation-sources">
         {sources.map(source => {
           const project = available.find(item => item.id === source.projectId);
-          const label = source.mode === 'clone' ? '克隆仓库' : project?.name ?? '项目已移除';
-          const change = (next: Source) => setSources(values => values.map(item => item.projectId === next.projectId ? next : item));
+          const label = project?.name ?? '项目已移除';
           return <fieldset className="investigation-source" key={source.projectId} disabled={locked}>
             <legend>{label}</legend>
             <button type="button" className="text-button" onClick={() => setSources(values => values.filter(item => item.projectId !== source.projectId))}
-              aria-label={'移除仓库 ' + label}>移除</button>
-            {source.mode === 'clone' ? <>
-              <label>代码仓地址<input required maxLength={2048} value={source.remote} placeholder="HTTPS、SSH 或本机仓库路径"
-                onChange={event => change({ ...source, remote: event.target.value })}/></label>
-              <label>排查分支<input maxLength={255} value={source.branch ?? ''} placeholder="默认分支"
-                onChange={event => change({ ...source, branch: event.target.value })}/></label>
-            </> : project && <SourceFields source={source} project={project} onChange={change}/>}
+              aria-label={'移除工作区 ' + label}>移除</button>
+            {project && <SourceFields source={source} project={project} onChange={next => setSources(values =>
+              values.map(item => item.projectId === next.projectId ? next : item))}/>}
           </fieldset>;
         })}
       </div>
       <div className="investigation-add">
-        <label>添加仓库<select value="" disabled={locked || !selected.length || sources.length >= maxRepos} onChange={event => add(event.target.value)}>
+        <label>添加工作区<select value="" disabled={locked || !selected.length || sources.length >= maxRepos} onChange={event => add(event.target.value)}>
           <option value="">选择已登记项目</option>
           {selected.map(project => <option key={project.id} value={project.id}>{project.name} · {project.path}</option>)}
         </select></label>
-        <button type="button" className="subtle" disabled={locked || sources.length >= maxRepos} onClick={() => void chooseDirectory(true)}>添加项目目录</button>
-        {cloneEnabled && <button type="button" className="subtle" disabled={locked || sources.length >= maxRepos} onClick={() => setSources(values => [
-          ...values, { projectId: crypto.randomUUID(), mode: 'clone', remote: '' },
-        ])}>从仓库地址克隆</button>}
+        <button type="button" className="subtle" disabled={locked || sources.length >= maxRepos} onClick={() => void chooseDirectory()}>选择本机目录</button>
       </div>
       <footer><button type="button" className="subtle" data-dismiss="dialog">取消</button><button className="primary" disabled={locked || !valid}>创建排查任务</button></footer>
     </form>
   </Dialog>;
 }
 
-function repoSessions(repo: InvestigationRepo, sessions: Session[], platform: string) {
+function repoSessions(taskId: string, repo: InvestigationRepo, sessions: Session[], platform: string) {
   const checkout = repo.checkout;
   if (!checkout) return [];
   const normalize = (value: string) => platform === 'win32' ? value.replaceAll('/', '\\').toLowerCase() : value;
   return sessions.filter(session => session.projectId === repo.projectId && !session.owner && !session.remote
+    && (session.investigationId ? session.investigationId === taskId : repo.mode !== 'workspace')
     && normalize(session.worktreePath ?? repo.projectPath) === normalize(checkout.path));
 }
 
@@ -209,8 +148,8 @@ function sessionStatus(session: Session) {
   return '已退出';
 }
 
-export function InvestigationWorkbench({ visible, connected, experienceEnabled, cloneEnabled, projects, sessions, platform, target, onSession, onNewSession, onGit, onCopyPath, onError }: {
-  visible: boolean; connected: boolean; experienceEnabled: boolean; cloneEnabled: boolean; projects: Project[]; sessions: Session[]; platform: string;
+export function InvestigationWorkbench({ visible, connected, experienceEnabled, workspaceBindingEnabled, projects, sessions, platform, target, onSession, onNewSession, onGit, onCopyPath, onError }: {
+  visible: boolean; connected: boolean; experienceEnabled: boolean; workspaceBindingEnabled: boolean; projects: Project[]; sessions: Session[]; platform: string;
   target?: { id: string; archived: boolean; nonce: number };
   onSession: (session: Session, repo: InvestigationRepo, task: TaskLink) => void;
   onNewSession: (repo: InvestigationRepo, checkout: InvestigationInspection, task: TaskLink, service: boolean) => void;
@@ -358,15 +297,15 @@ export function InvestigationWorkbench({ visible, connected, experienceEnabled, 
           <button type="button" className="subtle" aria-pressed={!archived} onClick={() => setArchived(false)}>进行中</button>
           <button type="button" className="subtle" aria-pressed={archived} onClick={() => setArchived(true)}>已归档</button>
         </div>
-        <input className="investigation-search" aria-label="搜索排查任务" placeholder="搜索任务、仓库…" value={query}
+        <input className="investigation-search" aria-label="搜索排查任务" placeholder="搜索任务、工作区…" value={query}
           onChange={event => setQuery(event.target.value)} onKeyDown={event => {
             if (event.key === 'Escape' && !event.nativeEvent.isComposing && query) { event.preventDefault(); setQuery(''); }
           }}/>
         {items.map(item => {
-          const live = item.repos.flatMap(repo => repoSessions(repo, sessions, platform)).filter(isLiveSession).length;
+          const live = item.repos.flatMap(repo => repoSessions(item.id, repo, sessions, platform)).filter(isLiveSession).length;
           const preparing = item.repos.filter(repo => pending.includes(item.id + repo.projectId)).length;
           return <button type="button" className="investigation-select" key={item.id} aria-current={task?.id === item.id ? 'true' : undefined} onClick={() => choose(item.id)}>
-            <strong>{item.title}</strong><small>{item.repos.length} 个仓库{preparing ? ' · ' + preparing + ' 个准备中' : ''}{live ? ' · ' + live + ' 个会话运行中' : ''}</small>
+            <strong>{item.title}</strong><small>{item.repos.length} 个工作区{preparing ? ' · ' + preparing + ' 个准备中' : ''}{live ? ' · ' + live + ' 个会话运行中' : ''}</small>
           </button>;
         })}
         {!items.length && <p role="status">{listLoading ? '正在读取排查任务…' : query.trim() ? '没有匹配的任务' : archived ? '没有已归档的任务' : '没有进行中的任务'}</p>}
@@ -378,7 +317,7 @@ export function InvestigationWorkbench({ visible, connected, experienceEnabled, 
           <button type="button" className="subtle" disabled={locked || pending.some(key => key.startsWith(task.id))
             || (experienceEnabled && !task.archived && noteConflict)} onClick={() => {
             if (!task.archived) {
-              const count = task.repos.flatMap(repo => repoSessions(repo, sessions, platform)).filter(isLiveSession).length;
+              const count = task.repos.flatMap(repo => repoSessions(task.id, repo, sessions, platform)).filter(isLiveSession).length;
               const capture = experienceEnabled ? '已保存的笔记和验证结果会沉淀为排查经验。' : '';
               const save = experienceEnabled && dirty ? '归档也会保存当前笔记。' : '';
               const running = count ? `仍有 ${count} 个运行中的会话。` : '';
@@ -396,26 +335,27 @@ export function InvestigationWorkbench({ visible, connected, experienceEnabled, 
           {task.repos.map(repo => {
             const key = task.id + repo.projectId;
             const read = reads[key], info = read && 'info' in read ? read.info : undefined;
-            const matching = repoSessions(repo, sessions, platform);
+            const matching = repoSessions(task.id, repo, sessions, platform);
             const project = projects.find(project => project.id === repo.projectId);
-            const waitingForClone = repo.mode === 'clone' && !repo.checkout;
+            const unpreparedLegacyClone = repo.mode === 'clone' && !repo.checkout;
             return <section className="investigation-repo" key={repo.projectId} aria-label={project?.name ?? repo.projectName}>
               <header>
                 <div><h4>{project?.name ?? repo.projectName}</h4>
-                  <small>{info ? info.branch ?? '游离 HEAD' : repo.checkout?.branch ?? (!repo.checkout ? (repo.mode === 'new' ? repo.baseRef || '当前 HEAD' : repo.mode === 'clone' ? repo.branch || '默认分支' : '现有目录') : '游离 HEAD')}{info ? ' · ' + (info.changes ? info.changes + ' 项未提交改动' : '工作区干净') : ''}</small>
+                  <small>{info?.changes === null ? '本机目录' : info ? (info.branch ?? '游离 HEAD') + ' · ' + (info.changes ? info.changes + ' 项未提交改动' : '工作区干净') : repo.checkout?.branch ?? '现有目录'}</small>
                 </div>
-                {repo.checkout && <button type="button" className="subtle" disabled={locked || !project} onClick={() => navigate(repo, info => onGit(repo, info, task))}>查看改动</button>}
+                {repo.checkout && info && info.changes !== null && <button type="button" className="subtle" disabled={locked || !project} onClick={() => navigate(repo, info => onGit(repo, info, task))}>查看改动</button>}
               </header>
               <div className="investigation-path">
                 <code title={repo.checkout?.path ?? repo.projectPath}>{repo.checkout?.path ?? repo.projectPath}</code>
                 {repo.checkout && <button type="button" className="text-button" onClick={() => onCopyPath(repo.checkout!.path)}>复制路径</button>}
               </div>
               {repo.mode === 'clone' && <div className="investigation-path"><code title={repo.remote}>{repo.remote}</code></div>}
-              {!project && !waitingForClone && <p role="alert">原项目已移除</p>}
+              {!project && !unpreparedLegacyClone && <p role="alert">原项目已移除</p>}
               {read && 'error' in read && <p role="alert">{read.error}</p>}
               {!repo.checkout && <>
                 {repo.error && <p role="alert">{repo.error}</p>}
-                {pending.includes(key) ? <p role="status">{waitingForClone ? '正在准备克隆…' : '正在准备工作区…'}</p> : !task.archived && <button type="button" className="subtle" disabled={locked || (!project && !waitingForClone)} onClick={() => void prepare(task, [repo])}>{waitingForClone ? (repo.error ? '重试克隆' : '克隆仓库') : repo.error ? '重试准备工作区' : '准备工作区'}</button>}
+                {unpreparedLegacyClone ? <p>这个旧任务尚无已准备的目录，可选现有工作区新建任务。</p> : pending.includes(key)
+                  ? <p role="status">正在检查工作区…</p> : !task.archived && <button type="button" className="subtle" disabled={locked || !project} onClick={() => void prepare(task, [repo])}>{repo.error ? '重试检查工作区' : '检查工作区'}</button>}
               </>}
               {matching.length > 0 && <ul className="investigation-sessions">
                 {matching.map(session => <li key={session.id}><button type="button" disabled={locked} onClick={() => onSession(session, repo, task)}>
@@ -463,9 +403,9 @@ export function InvestigationWorkbench({ visible, connected, experienceEnabled, 
             </button>}
           </div>
         </form>
-      </article> : <div className="investigation-detail investigation-empty">{archived ? '归档的任务可以重新打开' : '新建任务后，可从这里切换仓库和会话'}</div>}
+      </article> : <div className="investigation-detail investigation-empty">{archived ? '归档的任务可以重新打开' : '新建任务后，可从这里切换工作区和会话'}</div>}
     </div>
-    {visible && creating && createPortal(<CreateInvestigation projects={projects} connected={connected} cloneEnabled={cloneEnabled} opener={opener.current} onClose={() => setCreating(false)}
+    {visible && creating && createPortal(<CreateInvestigation projects={projects} connected={connected} workspaceBindingEnabled={workspaceBindingEnabled} opener={opener.current} onClose={() => setCreating(false)}
       onCreated={task => { update(task); choose(task.id); setArchived(false); setQuery(''); setCreating(false); void prepare(task, task.repos.filter(repo => !repo.checkout)); }}/>, document.body)}
     {visible && experienceEnabled && experienceDialog && createPortal(<ExperienceDialog connected={connected}
       target={tasks?.find(item => item.id === experienceDialog.taskId)} initialEntry={experienceDialog.sourceId}

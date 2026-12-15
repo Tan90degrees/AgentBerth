@@ -42,7 +42,7 @@ import { getWorkspaceState, publishWorkspaceState, useStableCallback, useWorkspa
 
 import { matchesSession, ProjectTree, ResizableSidebar } from './WorkspaceSidebar';
 import { ActivityBar } from './ActivityBar';
-import { INVESTIGATION_API_VERSION, INVESTIGATION_CLONE_API_VERSION, INVESTIGATION_EXPERIENCE_API_VERSION, type Investigation, type InvestigationInspection, type InvestigationRepo } from '../shared/investigations';
+import { INVESTIGATION_API_VERSION, INVESTIGATION_WORKSPACE_API_VERSION, INVESTIGATION_EXPERIENCE_API_VERSION, type Investigation, type InvestigationInspection, type InvestigationRepo } from '../shared/investigations';
 import { handleTabKeyDown, nextOpenTab } from './tab-navigation';
 import { SessionTabs, sessionTabId } from './SessionTabs';
 import { dismissSessionTab, isLiveSession as active, isTabDismissed, loadSessionTabs, openSessionTab, reconcileSessionTabs, sessionTabsKey } from './session-tabs';
@@ -235,7 +235,8 @@ export function App({sshWindow=false}: {sshWindow?: boolean}) {
   const session = projectSessions.find(item => item.id === sessionId);
   const hasSessionView = page === 'workspace' && !extensionView;
   const focusedWorkspace = hasSessionView && focusMode;
-  const investigationLink = hasSessionView && project
+  const boundInvestigation = hasSessionView ? session?.investigationId : undefined;
+  const investigationLink = boundInvestigation ? undefined : hasSessionView && project
     ? investigationLinks.current.get(JSON.stringify([project.id, selectedWorktreePath ?? project.path]))
     : undefined;
   useEffect(() => {
@@ -475,14 +476,14 @@ export function App({sshWindow=false}: {sshWindow?: boolean}) {
   function newSession(id = projectId, selectedPath: string | null = id === projectId ? selectedWorktreePath : null) { const selected=state.settings.defaultAgent;const fallback=selected==='custom'||['codex','claude','opencode','pi'].includes(selected)&&!extensionEnabled(state.extensions,'agent.'+selected)||selected.startsWith('agent:')&&!state.agents?.some(item=>item.id===selected&&(item.acp||item.sourceId?.startsWith('ext.')));sessionForm({ title: '', agent: fallback?'shell':selected, command: state.settings.defaultAgent === 'custom' ? state.settings.defaultCommand : state.agents?.find(item => item.id === state.settings.defaultAgent)?.command ?? '', terminal: null, startNow: true, worktreePath: selectedPath }, false, { projectId: id }); }
   const openAcpSetup=()=>{setRequestedPlugin(null);setPluginTab('agents');setPage('plugins');};
   function newInvestigationSession(repo: InvestigationRepo, checkout: InvestigationInspection, task: Pick<Investigation, 'id' | 'title' | 'archived'>, service: boolean) {
-    investigationLinks.current.set(JSON.stringify([repo.projectId, checkout.path]), task);
+    if (state.apiVersion < INVESTIGATION_WORKSPACE_API_VERSION) investigationLinks.current.set(JSON.stringify([repo.projectId, checkout.path]), task);
     const taskTitle = task.title;
     const title = (taskTitle + (service ? ' · 验证' : '')).slice(0, 92);
     const names = state.sessions.filter(item => item.projectId === repo.projectId).map(item => item.title);
     sessionForm({
       title: nextSessionTitle(title, names), agent: 'shell', command: '', terminal: null,
-      startNow: true, worktreePath: checkout.path, service,
-    }, false, { projectId: repo.projectId, investigation: { title: taskTitle, path: checkout.path, service } });
+      startNow: true, worktreePath: checkout.path === repo.projectPath ? null : checkout.path, service,
+    }, false, { projectId: repo.projectId, investigation: { id: task.id, title: taskTitle, path: checkout.path, service } });
   }
   function openInvestigationGit(repo: InvestigationRepo, checkout: InvestigationInspection, task: Pick<Investigation, 'id' | 'title' | 'archived'>) {
     const target = workspaceProjects.find(project => project.id === repo.projectId);
@@ -592,10 +593,11 @@ export function App({sshWindow=false}: {sshWindow?: boolean}) {
   async function submitSession(values: SessionFormValues) {
     const { title, agent, command, terminal, remote, worktreePath, service, startNow } = values;
     const editing = modal === 'editSession' || modal === 'editSshSession';
+    const investigationId = !editing && state.apiVersion >= INVESTIGATION_WORKSPACE_API_VERSION ? modalTarget?.investigation?.id : undefined;
     const sessionTitle = title.trim() || nextSessionTitle(remote ? 'SSH' : agentNames[agent], (remote ? state.sessions.filter(item=>item.remote) : actionProjectSessions).map(item=>item.title));
     const result = await perform<Session>(editing ? 'updateSession' : remote ? 'createRemoteSession' : 'createSession', remote && !editing
       ? {title:sessionTitle, remote}
-      : { ...(editing ? {sessionId:actionSession!.id} : {projectId:actionProject!.id}), title:sessionTitle, agent:remote?'shell':agent, ...(state.apiVersion>=51?{service:!remote&&agent==='shell'&&service}:{}), command:remote?'':isCustomAgent(agent)||agent==='shell'&&service?command:'', terminal:remote?null:terminal, remote, worktreePath:remote?null:worktreePath });
+      : { ...(editing ? {sessionId:actionSession!.id} : {projectId:actionProject!.id}), ...(investigationId ? { investigationId } : {}), title:sessionTitle, agent:remote?'shell':agent, ...(state.apiVersion>=51?{service:!remote&&agent==='shell'&&service}:{}), command:remote?'':isCustomAgent(agent)||agent==='shell'&&service?command:'', terminal:remote?null:terminal, remote, worktreePath:remote?null:worktreePath });
     if (result) { if (!editing) { if(result.remote){selectSsh(result.id);setSshOpen(true);}else selectSession(result.projectId, result.id); setSearch(''); setFilter('all'); } setModalRequest(null); if (!editing && startNow) await perform('start', { sessionId: result.id, resume: false, cols: 100, rows: 30 }); }
   }
   async function submitRename(kind: 'renameSession' | 'renameProject', value: string) {
@@ -751,10 +753,15 @@ export function App({sshWindow=false}: {sshWindow?: boolean}) {
             <h2 className="workbench-session-title" title={session && tab !== 'preview' ? [session.title, session.service ? '服务终端' : agentNames[session.agent], statusNames[session.latestRun?.status ?? ''] ?? '待启动'].filter(Boolean).join(' · ') : undefined}>{tab==='preview'?'文件预览':session?.title??'项目工作区'}</h2>
           </div>
         </>:<span className="workbench-page-title">AgentBerth</span>}</div>
-        <div className="topbar-status">{investigationLink && <button type="button" className="workbench-control icon-button investigation-return"
-          aria-label="返回排查任务" title={'返回排查任务 · '+investigationLink.title} onClick={() => {
-            setInvestigationTarget({ id: investigationLink.id, archived: investigationLink.archived, nonce: ++investigationSequence.current });
-            openInvestigations();
+        <div className="topbar-status">{(boundInvestigation || investigationLink) && <button type="button" className="workbench-control icon-button investigation-return"
+          aria-label="返回排查任务" title={investigationLink ? '返回排查任务 · '+investigationLink.title : '返回排查任务'} onClick={() => {
+            const from = sessionId;
+            const task = boundInvestigation ? window.berth.rpc<Investigation>('investigations', { action: 'get', taskId: boundInvestigation }) : Promise.resolve(investigationLink);
+            void task.then(value => {
+              if (!value || selectedSessionRef.current !== from) return;
+              setInvestigationTarget({ id: value.id, archived: value.archived, nonce: ++investigationSequence.current });
+              openInvestigations();
+            }).catch(reason => setError(String(reason)));
           }}><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true"><path d="m7 4-4 4 4 4M3 8h10"/></svg></button>}{hasSessionView && project && <button type="button" className="workbench-control icon-button focus-toggle"
           aria-label="专注模式" aria-pressed={focusedWorkspace} aria-keyshortcuts="Control+Shift+M"
           title={focusedWorkspace ? '退出专注模式 · Ctrl+Shift+M' : '专注模式 · Ctrl+Shift+M'} onClick={() => setFocusMode(value => !value)}><Icon kind="focus"/></button>}<NotificationCenter notices={notices} open={notificationOpen} onOpenChange={changeNotificationOpen} onDismiss={closeNotice} onClear={()=>setNotices([])} onCopy={text=>void copyText(text,'通知')} />{features.ssh&&state.apiVersion>=21&&<button type="button" className={`workbench-control ssh-toggle${!sshWindowState.detached&&sshOpen&&page==='workspace'?' selected':''}`} aria-label={sshRunning>0?`SSH 面板，${sshRunning} 个连接`:'SSH 面板'} aria-expanded={!sshWindowState.detached&&sshOpen&&page==='workspace'} aria-controls="ssh-workspace-dock" onClick={()=>{if(sshWindowState.detached){void changeSshWindow('open').catch(reason=>setError(String(reason)));return;}setSshOpen(previous=>focusedWorkspace||page!=='workspace'||!previous);setFocusMode(false);setPage('workspace');}} title={sshWindowState.detached?'SSH 已在独立窗口中，点击前往':sshRunning>0?`${sshRunning} 个 SSH 连接正在运行`:undefined}><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3m6 0h4"/></svg><span className="workbench-control-label">SSH</span>{sshUnread&&<span className="workbench-output-indicator" role="img" aria-label="SSH 有新输出" title="SSH 有新输出"/>}{sshRunning>0&&<span className="ssh-count" aria-hidden="true">{sshRunning>99?'99+':sshRunning}</span>}</button>}{features.git && page === 'workspace' && !extensionView && project && <GitBranch key={`${project.id}:${project.path}:${selectedWorktreePath ?? 'main'}`} project={project} enabled={connected && state.apiVersion >= 13} worktreePath={selectedWorktreePath} onOpen={() => openGit(project)} />}<button type="button" className={`workbench-control status-summary${statusOpen ? ' selected' : ''}`} aria-label={`运行状态详情 · 本机终端 ${running-sshRunning} / ${state.maxActiveTerminals}`} aria-expanded={statusOpen} onClick={() => { setNotificationOpen(false); setStatusOpen(value => !value); }}><span className={`dot ${connected ? 'live' : ''}`} /><span className="status-label">本机</span><span>{state.apiVersion>=27?`${running-sshRunning} / ${state.maxActiveTerminals}`:`${running} 个终端`}</span><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="m3 5 3 3 3-3" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round"/></svg></button><div className="status-popover" data-native-overlay={statusOpen?'status':undefined} hidden={!statusOpen} role="group" aria-label="运行状态详情"><div className="status-detail"><span>SSH 连接</span><strong>{sshRunning} / {state.maxSshTerminals}</strong></div><div className="status-detail"><span>后台服务</span><strong>{connected ? '已连接' : '未连接'}</strong></div>{page==='workspace'&&!extensionView&&session&&active(session)&&<div className="status-detail"><span>当前会话</span><ResourceBadge scope="session" id={session.id} runId={session.latestRun?.id} full/></div>}<div className="status-detail"><span>偏好与更多</span><button type="button" className="text-button" onClick={() => { setStatusOpen(false); setPage('settings'); }}>打开设置</button></div></div>{page==='workspace'&&extensionView&&<button type="button" className="icon-button workbench-control" aria-label="关闭插件视图" title="关闭插件视图" onClick={()=>setExtensionView(null)}>×</button>}</div>
@@ -775,9 +782,9 @@ export function App({sshWindow=false}: {sshWindow?: boolean}) {
       </div> : loading ? <WorkspaceSkeleton /> : <>
         {!sshWindow && investigationsOpened && state.apiVersion >= INVESTIGATION_API_VERSION && <Suspense fallback={page === 'investigations' ? <WorkspaceSkeleton /> : null}><InvestigationWorkbench visible={page === 'investigations'} connected={connected}
           experienceEnabled={state.apiVersion >= INVESTIGATION_EXPERIENCE_API_VERSION}
-          cloneEnabled={state.apiVersion >= INVESTIGATION_CLONE_API_VERSION}
+          workspaceBindingEnabled={state.apiVersion >= INVESTIGATION_WORKSPACE_API_VERSION}
           projects={workspaceProjects} sessions={state.sessions} platform={state.platform} target={investigationTarget} onSession={(item,repo,task)=>{
-            if (repo.checkout) investigationLinks.current.set(JSON.stringify([repo.projectId, repo.checkout.path]), task);
+            if (repo.checkout && !item.investigationId) investigationLinks.current.set(JSON.stringify([repo.projectId, repo.checkout.path]), task);
             selectSession(item.projectId,item.id);
           }}
           onNewSession={newInvestigationSession} onGit={openInvestigationGit} onCopyPath={path => void copyText(path, '工作区路径')} onError={setError}/></Suspense>}

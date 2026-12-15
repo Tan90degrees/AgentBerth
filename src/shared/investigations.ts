@@ -2,25 +2,21 @@ import { z } from 'zod';
 
 export const INVESTIGATION_API_VERSION = 70;
 export const INVESTIGATION_EXPERIENCE_API_VERSION = 71;
-export const INVESTIGATION_CLONE_API_VERSION = 72;
+export const INVESTIGATION_WORKSPACE_API_VERSION = 73;
 export const INVESTIGATION_EXPERIENCE_PAGE_SIZE = 20;
 export const INVESTIGATION_EXPERIENCE_REFERENCE_LIMIT = 16;
 const taskId = z.uuid();
 const projectId = z.uuid();
 const checkoutPath = z.string().min(1).max(4096);
-const ref = z.string().trim().min(1).max(255)
-  .refine(value => !value.startsWith('-') && !/[\\\s\x00-\x1f]/.test(value), '基线引用无效');
 const repoInput = z.discriminatedUnion('mode', [
-  z.object({ projectId, mode: z.literal('new'), baseRef: ref.optional() }).strict(),
+  z.object({ projectId, mode: z.literal('workspace'), worktreePath: checkoutPath.nullable() }).strict(),
   z.object({ projectId, mode: z.literal('existing'), worktreePath: checkoutPath.nullable() }).strict(),
-  z.object({ projectId, mode: z.literal('clone'), remote: z.string().trim().min(1).max(2048).refine(value => !/[\x00-\x1f\x7f]/.test(value), '仓库地址无效'), branch: ref.optional() }).strict(),
 ]);
 export const investigationRequestSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('list') }).strict(),
   z.object({ action: z.literal('get'), taskId }).strict(),
   z.object({
     action: z.literal('create'), taskId, title: z.string().trim().min(1).max(100),
-    workingDirectory: checkoutPath.optional(),
     repos: z.array(repoInput).min(1).max(16).refine(repos => new Set(repos.map(repo => repo.projectId)).size === repos.length, '每个项目只能选择一次'),
   }).strict(),
   z.object({ action: z.literal('prepare'), taskId, projectId }).strict(),
@@ -47,7 +43,10 @@ export interface InvestigationCheckout {
   root: string;
   branch: string | null;
 }
-export type InvestigationRepo = z.infer<typeof repoInput> & {
+// Older task records still point at their previously prepared checkouts.
+export type InvestigationRepo = (z.infer<typeof repoInput>
+  | { projectId: string; mode: 'new'; baseRef?: string }
+  | { projectId: string; mode: 'clone'; remote: string; branch?: string }) & {
   projectName: string;
   projectPath: string;
   baseCommit?: string;
@@ -61,7 +60,6 @@ export interface Investigation {
   archived: boolean;
   notes: string;
   repos: InvestigationRepo[];
-  cloneDirectory?: string;
   experienceCollectedAt?: string;
   experienceUpdatedAt?: string;
   experienceConfirmed?: boolean;
@@ -69,7 +67,7 @@ export interface Investigation {
   validationResults?: InvestigationValidationResult[];
 }
 export interface InvestigationInspection extends InvestigationCheckout {
-  changes: number;
+  changes: number | null;
 }
 
 export interface InvestigationValidationResult {

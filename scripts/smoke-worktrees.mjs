@@ -94,6 +94,8 @@ async function checkInvestigations(page, { folder, root, project, session, run }
     }
     throw new Error('Timed out waiting for ' + description);
   }
+  const existingCheckout = path.join(folder, 'existing investigation worktree');
+  await git(root, 'worktree', 'add', '-b', 'investigation/existing', existingCheckout);
   const tools = await rpc('createProject', { name: 'Diagnostics fixture', path: second });
   const board = () => page.getByRole('region', { name: '排查任务', exact: true });
   const open = async () => {
@@ -105,8 +107,12 @@ async function checkInvestigations(page, { folder, root, project, session, run }
   await board().getByRole('button', { name: '＋ 新建排查任务', exact: true }).click();
   const form = page.getByRole('dialog', { name: '新建排查任务', exact: true });
   await form.getByLabel('任务名称').fill('Inspect memory');
-  await form.getByLabel('添加仓库').selectOption(project.id);
-  await form.getByLabel('添加仓库').selectOption(tools.id);
+  await form.getByLabel('添加工作区').selectOption(project.id);
+  const workspace = form.getByRole('group', { name: 'Worktree fixture', exact: true }).getByLabel('工作区', { exact: true });
+  const existingOption = workspace.locator('option').filter({ hasText: 'investigation/existing' });
+  await existingOption.waitFor({ state: 'attached' });
+  await workspace.selectOption(await existingOption.getAttribute('value'));
+  await form.getByLabel('添加工作区').selectOption(tools.id);
   await form.getByRole('button', { name: '创建排查任务', exact: true }).click();
   await form.waitFor({ state: 'hidden' });
   const codeRepo = () => detail().getByRole('region', { name: 'Worktree fixture', exact: true });
@@ -125,6 +131,8 @@ async function checkInvestigations(page, { folder, root, project, session, run }
   ), 'the task CLI to start');
   const id = terminal.id;
   assert.equal(terminal.worktreePath, checkout);
+  assert.equal(checkout, await realpath(existingCheckout));
+  assert.equal(terminal.investigationId, task.id);
   await page.waitForFunction(id => document.querySelector('.workbench-header')?.getAttribute('data-session-id') === id, id);
 
   await open();
@@ -178,7 +186,9 @@ async function checkInvestigations(page, { folder, root, project, session, run }
   await detail().getByRole('button', { name: '撤回结论确认', exact: true }).waitFor();
   await board().getByRole('button', { name: '＋ 新建排查任务', exact: true }).click();
   await form.getByLabel('任务名称').fill('Inspect memory again');
-  await form.getByLabel('添加仓库').selectOption(project.id);
+  await form.getByLabel('添加工作区').selectOption(project.id);
+  await existingOption.waitFor({ state: 'attached' });
+  await workspace.selectOption(await existingOption.getAttribute('value'));
   await form.getByRole('button', { name: '创建排查任务', exact: true }).click();
   await form.waitFor({ state: 'hidden' });
   const related = board().getByRole('region', { name: '可复用的排查经验', exact: true });
@@ -192,34 +202,23 @@ async function checkInvestigations(page, { folder, root, project, session, run }
   assert.equal(latest.id, run.id);
   assert.equal(latest.status, 'running');
 
-  const workingDirectory = path.join(folder, 'investigation clones');
-  const remote = path.join(folder, 'worktree-remote.git');
-  await mkdir(workingDirectory);
-  await board().getByRole('button', { name: '＋ 新建排查任务', exact: true }).click();
-  await form.getByLabel('任务名称').fill('Inspect remote branch');
-  await form.getByRole('button', { name: '从仓库地址克隆', exact: true }).click();
-  await form.getByLabel('工作目录', { exact: true }).fill(workingDirectory);
-  await form.getByLabel('代码仓地址', { exact: true }).fill(remote);
-  await form.getByLabel('排查分支', { exact: true }).fill('feature/remote-worktree');
-  await form.getByRole('button', { name: '创建排查任务', exact: true }).click();
-  await form.waitFor({ state: 'hidden' });
-  const cloned = board().getByRole('article', { name: 'Inspect remote branch', exact: true });
-  await cloned.getByText('feature/remote-worktree', { exact: false }).first().waitFor();
-  await cloned.getByRole('button', { name: '新建 CLI 会话', exact: true }).click();
-  await cli.getByLabel('会话名称').fill('Cloned branch CLI');
+  const followup = board().getByRole('article', { name: 'Inspect memory again', exact: true });
+  await followup.getByRole('button', { name: '新建 CLI 会话', exact: true }).click();
+  await cli.getByLabel('会话名称').fill('Follow-up CLI');
   await cli.getByRole('button', { name: '创建并启动' }).click();
   await cli.waitFor({ state: 'hidden' });
-  const cloneTask = (await rpc('investigations', { action: 'list' })).find(item => item.title === 'Inspect remote branch');
-  const clonePath = cloneTask.repos[0].checkout.path;
-  assert.match(path.relative(await realpath(workingDirectory), path.dirname(clonePath)), /^berth-[a-f0-9]{8}-[^\\/]+$/);
-  assert.equal(await git(clonePath, 'branch', '--show-current'), 'feature/remote-worktree');
-  assert.equal((await readFile(path.join(clonePath, 'from-remote.txt'), 'utf8')).trim(), 'WORKTREE_REMOTE_CONTENT');
+  const followupRun = await until(async () => (await rpc('state', {})).sessions.find(
+    item => item.title === 'Follow-up CLI' && item.latestRun?.status === 'running'
+  ), 'the follow-up CLI to start');
+  assert.equal(followupRun.worktreePath, checkout);
+  assert.notEqual(followupRun.investigationId, task.id);
   await page.locator('.workbench-header').getByRole('img', { name: '运行中', exact: true }).waitFor();
-  const cloneSession = (await rpc('state', {})).sessions.find(item => item.title === 'Cloned branch CLI');
-  assert.equal(cloneSession.latestRun.status, 'running');
-  assert.equal(cloneSession.worktreePath, clonePath);
-  assert.equal((await rpc('state', {})).sessions.find(item => item.id === session.id).latestRun.id, run.id);
-  console.log('Investigation smoke: isolated Git changes, experience reuse, branch clone and concurrent CLI sessions passed');
+  await page.getByRole('button', { name: '返回排查任务', exact: true }).click();
+  await followup.waitFor();
+  await followup.getByRole('button', { name: /Follow-up CLI.*运行中/ }).waitFor();
+  assert.equal(await followup.getByRole('button', { name: /Isolation CLI/ }).count(), 0);
+  assert.equal((await rpc('state', {})).sessions.find(item => item.id === terminal.id).latestRun.id, terminal.latestRun.id);
+  console.log('Investigation smoke: existing workspaces, experience reuse and concurrent task sessions passed');
 }
 
 if(process.argv[1]&&fileURLToPath(import.meta.url)===path.resolve(process.argv[1])){
